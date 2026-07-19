@@ -55,7 +55,6 @@ else
       -e 's#`macos/presets/#`presets/#g' \
       -e 's#`macos/assets/#`assets/#g' \
       -e 's#`macos/scripts/#`scripts/#g' \
-      -e 's#`docs/images/codex-qq-2007-preview.png` is a user-authorized runtime screenshot included for repository documentation only\.#`docs/images/codex-qq-2007-preview.png` is a repository-only runtime screenshot and is not included in this standalone archive.#' \
       "$NOTICE_TARGET" > "$temporary"
     /bin/mv "$temporary" "$NOTICE_TARGET"
 
@@ -64,8 +63,8 @@ else
       printf 'Standalone QQ2007 documentation retains a repository-only macOS path.\n' >&2
       exit 1
     fi
-    /usr/bin/grep -F -q 'is not included in this standalone archive' "$NOTICE_TARGET" || {
-      printf 'Standalone NOTICE does not identify the repository-only preview.\n' >&2
+    /usr/bin/grep -F -q 'are not included in standalone archives' "$NOTICE_TARGET" || {
+      printf 'Standalone NOTICE does not document excluded private interface captures.\n' >&2
       exit 1
     }
     exit 0
@@ -115,9 +114,6 @@ fi
 /bin/cp -R "$DOCS_SOURCE/images/gallery" "$DOCS_TARGET/images/"
 /bin/cp -R "$DOCS_SOURCE/images/presets" "$DOCS_TARGET/images/"
 /bin/cp "$DOCS_SOURCE/images/hero-banner-red-white.png" "$DOCS_TARGET/images/"
-if [ -f "$DOCS_SOURCE/images/sponsor-passion8.png" ]; then
-  /bin/cp "$DOCS_SOURCE/images/sponsor-passion8.png" "$DOCS_TARGET/images/"
-fi
 
 # Prompt guides are authored from the repository root. The macOS tree becomes
 # the root of standalone archives, while Windows files remain repository-only.

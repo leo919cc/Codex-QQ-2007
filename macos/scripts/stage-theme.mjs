@@ -87,6 +87,9 @@ async function main() {
   if (path.basename(theme.image) !== theme.image) {
     throw new Error("Theme image must stay inside its theme directory");
   }
+  if (theme.image.startsWith(".")) {
+    throw new Error("Theme image basename must not start with a dot");
+  }
   if (theme.image === "theme.json") {
     throw new Error("Theme image must not replace theme.json");
   }
@@ -104,6 +107,9 @@ async function main() {
       typeof fileName !== "string" || !fileName || path.basename(fileName) !== fileName
       || fileName === "theme.json" || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(fileName)
     ) throw new Error(`Theme decoration ${key} must stay inside its theme directory`);
+    if (fileName.startsWith(".")) {
+      throw new Error(`Theme decoration ${key} basename must not start with a dot`);
+    }
     decorationNames.push(fileName);
   }
   const assetNames = [...new Set([theme.image, ...decorationNames])];

@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -83,15 +84,64 @@ function isContainedPath(rootPath, candidatePath) {
 }
 
 if (mode === "reset-demo") {
+  if (!hasValue("output-dir")) {
+    throw new Error("reset-demo requires the managed theme --output-dir.");
+  }
+  const home = process.env.HOME;
+  if (!home || !path.isAbsolute(home)) {
+    throw new Error("HOME must be an absolute path before resetting the managed theme.");
+  }
+  const managedThemeDir = path.resolve(
+    os.homedir(),
+    "Library",
+    "Application Support",
+    "CodexDreamSkinStudio",
+    "theme",
+  );
+  const managedStateRoot = path.dirname(managedThemeDir);
+  if (outputDir !== managedThemeDir) {
+    throw new Error("reset-demo may only clear the managed CodexDreamSkinStudio theme directory.");
+  }
   const realRoot = await fs.realpath(root);
-  const realOutput = await fs.realpath(outputDir).catch((error) => {
+  const stateRootStat = await fs.lstat(managedStateRoot).catch((error) => {
     if (error.code === "ENOENT") return null;
     throw error;
   });
-  if (isContainedPath(root, outputDir) || (realOutput && isContainedPath(realRoot, realOutput))) {
-    throw new Error("Refusing to delete project files; pass a user --output-dir.");
+  if (stateRootStat?.isSymbolicLink() || (stateRootStat && !stateRootStat.isDirectory())) {
+    throw new Error("Managed theme parent must be a real directory, not a link or file.");
   }
-  await fs.rm(outputDir, { recursive: true, force: true });
+  if (stateRootStat) {
+    const realStateRoot = await fs.realpath(managedStateRoot);
+    if (realStateRoot !== managedStateRoot) {
+      throw new Error("Managed theme parent must be a canonical directory without symlink indirection.");
+    }
+  }
+  const outputStat = await fs.lstat(outputDir).catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!outputStat) {
+    console.log("Restored the bundled abstract demo preset.");
+    process.exit(0);
+  }
+  if (outputStat.isSymbolicLink() || !outputStat.isDirectory()) {
+    throw new Error("Managed theme output must be a real directory, not a link or file.");
+  }
+  const realOutput = await fs.realpath(outputDir);
+  if (realOutput !== outputDir) {
+    throw new Error("Managed theme output must be a canonical directory without symlink indirection.");
+  }
+  if (isContainedPath(root, outputDir) || isContainedPath(realRoot, realOutput)) {
+    throw new Error("Refusing to delete project files.");
+  }
+  const entries = await fs.readdir(outputDir, { withFileTypes: true });
+  if (entries.some((entry) => !entry.isFile())) {
+    throw new Error("Managed theme output contains a link or directory; nothing was removed.");
+  }
+  for (const entry of entries) {
+    await fs.unlink(path.join(outputDir, entry.name));
+  }
+  await fs.rmdir(outputDir);
   console.log("Restored the bundled abstract demo preset.");
   process.exit(0);
 }

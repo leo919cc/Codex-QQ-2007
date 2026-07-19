@@ -14,25 +14,30 @@ This file is an optional Codex capability entry. The delivery is a complete stan
 2. Switch to `preset-codex-1907-deep` and start the installed engine.
 3. Use the toolbar skin button to switch between the deep replica and original Codex.
 4. Verify the live result with `Verify Codex Dream Skin.command`.
-5. Restore the official appearance with `Restore Codex Dream Skin.command`.
+5. Restore only the official appearance with `Restore Codex Dream Skin.command`; this intentionally keeps the tool, SwiftBar plugin, marker launchers, and private themes.
+6. Fully uninstall only when explicitly requested by running the installed `scripts/restore-dream-skin-macos.sh --uninstall --restart-codex`; this restores the prior SwiftBar plugin directory and removes only project-owned install/state paths and marked launchers.
 
 ## Guardrails
 
 - Never modify the official `.app`, `app.asar`, or its code signature.
 - Use the official Codex app's signed Node.js runtime only after validating its signature, Team ID, architecture, and minimum version.
-- Bind CDP to loopback, verify that the listener belongs to Codex, and reject non-Codex renderer targets.
+- Launch the verified official Codex executable with a parent-child CDP pipe; never open a TCP debugging port or provide a socket fallback.
+- Keep the pipe owned by the controller for the full themed session and reject non-Codex renderer targets.
 - Preserve all native cards, navigation, project selectors, task content, composer controls, and keyboard focus.
 - Preserve native project, task, message, Diff, approval, reasoning, tool-call, and composer structures.
 - Keep decoration at `pointer-events: none`.
 - Require explicit authorization before restarting an already-running Codex instance.
-- Stop an injector only when its recorded PID, executable, command line, and start time all match.
+- Stop a controller only when its recorded PID, executable, command line, instance token, and start time all match.
+- Never persist renderer titles, routes, conversation text, project names, profile text, or visual captures as verification evidence.
+- Treat `--uninstall` as distinct from appearance restore; never imply that the appearance-only command removes private themes or persistent menu components.
 
 ## Key resources
 
 - `../README.md`: repository overview and installation guide.
 - `../docs/CODEX-1907.md`: skin switching and personalization guide.
-- `scripts/injector.mjs`: CDP connection, injection, removal, verification, and screenshots.
+- `scripts/pipe-controller.mjs`: private pipe ownership, official app launch, lifecycle, and privacy-safe state.
+- `scripts/cdp-pipe.mjs`: bounded NUL-framed DevTools protocol transport.
+- `scripts/injector.mjs`: payload construction, managed injection, removal, and privacy-safe verification.
 - `assets/dream-skin.css`: live native interface styling.
 - `assets/renderer-inject.js`: idempotent DOM integration and cleanup.
 - `scripts/doctor-macos.sh`: signed-runtime, payload, and optional live-session self-check.
-- `scripts/codex-2007-acceptance-plan.mjs`: responsive release acceptance contract.

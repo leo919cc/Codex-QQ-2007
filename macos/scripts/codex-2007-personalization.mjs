@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
 import { readImageMetadata } from "./image-metadata.mjs";
+import { reencodeAndSanitizeBytes } from "./sanitize-user-image.mjs";
 
 const ids = ["preset-codex-1907-deep"];
 const OPEN_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
@@ -17,9 +18,14 @@ for (let index = 2; index < process.argv.length; index += 2) {
   options.set(key.slice(2), value);
 }
 
-const themesRoot = options.get("themes-root");
-if (!themesRoot) throw new Error("Missing --themes-root.");
+const themesRootOption = options.get("themes-root");
+if (!themesRootOption) throw new Error("Missing --themes-root.");
+const themesRoot = path.resolve(themesRootOption);
+const themesRootStat = await fs.lstat(themesRoot);
 const canonicalRoot = await fs.realpath(themesRoot);
+if (!themesRootStat.isDirectory() || themesRootStat.isSymbolicLink() || canonicalRoot !== themesRoot) {
+  throw new Error("Theme library root must be a canonical directory, not a symbolic link.");
+}
 
 function sameStat(left, right) {
   return left.isFile() && right.isFile() && left.dev === right.dev && left.ino === right.ino &&
@@ -155,9 +161,9 @@ try {
 
   const baseProfile = records[0].raw.profile || {};
   const profile = {
-    nickname: textOption("nickname", baseProfile.nickname || "张奈斯", 40),
-    signature: textOption("signature", baseProfile.signature || "别迷恋姐，姐只是个传说。", 120),
-    level: textOption("level", baseProfile.level || "LV07", 16),
+    nickname: textOption("nickname", baseProfile.nickname || "Codex 用户", 40),
+    signature: textOption("signature", baseProfile.signature || "保持好奇，持续构建。", 120),
+    level: textOption("level", baseProfile.level || "LV01", 16),
     status: options.get("status") || baseProfile.status || "online",
     statuses: ["online", "busy", "offline"],
   };
@@ -171,7 +177,15 @@ try {
     if (bytes.length < 1 || !readImageMetadata(bytes, ".png")) {
       throw new Error(`${optionName} must be a valid PNG no larger than 16 MB.`);
     }
-    return bytes;
+    const sanitized = await reencodeAndSanitizeBytes(bytes, {
+      format: "png",
+      inputExtension: ".png",
+      maxDimension: 4096,
+    });
+    if (!readImageMetadata(sanitized, ".png")) {
+      throw new Error(`${optionName} could not be safely re-encoded as PNG.`);
+    }
+    return sanitized;
   }
 
   const assistant = await validatedPng("assistant");
@@ -263,7 +277,7 @@ try {
     throw error;
   }
 
-  process.stdout.write(`${JSON.stringify({ pass: true, profile })}\n`);
+  process.stdout.write(`${JSON.stringify({ pass: true })}\n`);
 } finally {
   await releaseLock();
 }

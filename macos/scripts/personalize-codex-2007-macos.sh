@@ -1,6 +1,7 @@
 #!/bin/bash
 
 set -euo pipefail
+umask 077
 . "$(cd "$(dirname "$0")" && pwd -P)/common-macos.sh"
 
 NICKNAME=""
@@ -36,6 +37,7 @@ for id in preset-codex-1907-deep; do
 done
 
 temporary_dir="$(/usr/bin/mktemp -d "$STATE_ROOT/.codex-2007-personalize.XXXXXX")"
+/bin/chmod 700 "$temporary_dir"
 cleanup() { /bin/rm -rf "$temporary_dir"; }
 trap cleanup EXIT
 
@@ -44,8 +46,9 @@ prepare_image() {
   local output="$2"
   [ -f "$source" ] || fail "Personalization image not found: $source"
   [ ! -L "$source" ] || fail "Personalization image must not be a symbolic link."
-  /usr/bin/sips -s format png "$source" --out "$output" >/dev/null \
-    || fail "macOS could not convert this image to PNG."
+  "$NODE" "$SCRIPT_DIR/sanitize-user-image.mjs" \
+    --input "$source" --output "$output" --format png --max-dimension 4096 >/dev/null \
+    || fail "macOS could not safely prepare this image as PNG."
   local bytes
   bytes="$(/usr/bin/stat -f '%z' "$output")"
   [ "$bytes" -gt 0 ] && [ "$bytes" -le 16777216 ] \

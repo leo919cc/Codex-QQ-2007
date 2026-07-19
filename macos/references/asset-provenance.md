@@ -3,10 +3,11 @@
 ## Bundled demo hero
 
 - File: `assets/portal-hero.png`
-- SHA-256: `cec7a03d1ca8f60add2bfb7d3fcd3fe29225ffeb3f68f98301f140535c470ac5`
-- Created: 2026-07-15 via gpt-image-2 (fuck.codexapis.com)
+- SHA-256: `7560d50a27fe263f527aee3908db5776ef10e888b3582dbd2105409642074cc9`
+- Repository origin: first present in commit `5a976fd54a3a76ac9d3a509ed9c5d17c7814ff74` (2026-07-18)
+- Creation record: the original creator and generation service cannot be independently verified from repository history; embedded generator metadata was removed before redistribution
 - Purpose: default banner / task background preset for light red-white product hero
-- Rights: generated for this project theme pack
+- Rights: distributed as part of this repository; review source records before relying on broader redistribution rights
 
 ## User themes
 
@@ -15,13 +16,15 @@ Images chosen through Customize belong to the user (or their licensors).
 ## Codex 2007 personal presets
 
 - File: `presets/preset-codex-1907-deep/background.jpg`
-- Created: 2026-07-17 with the built-in OpenAI image generation tool from a user-supplied UI-era reference; pure background only.
+- Created: 2026-07-17 with a local image-generation tool from a UI-era reference; pure background only.
 - File: `presets/preset-codex-1907-deep/qq-show.png`
-- Created: 2026-07-17 with the built-in OpenAI image generation tool from a user-supplied dress-up-avatar reference; original fictional adult character.
+- Created: 2026-07-17 with a local image-generation tool from a dress-up-avatar reference; original fictional adult character.
 - File: `presets/preset-codex-1907-deep/assistant.png`
-- Created: 2026-07-17 with the built-in OpenAI image generation tool; original fictional blue robot.
-- Purpose: personal Codex 2007 theme presets for the requesting user.
-- Rights: generated for this local customization; review rights separately before public redistribution.
+- Created: 2026-07-17 with a local image-generation tool; original fictional blue robot.
+- Purpose: bundled Codex 2007 theme preset.
+- Rights: distributed with this repository; review source records before relying on broader redistribution rights.
+
+All bundled raster assets are stripped of EXIF, XMP, GPS, comments, editing records, and other non-rendering metadata before publication. Abstract preset regeneration applies the same metadata filter.
 
 ## Codex 2007 bitmap icon sprite
 

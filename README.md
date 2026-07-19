@@ -6,8 +6,8 @@
 
 ## 当前版本
 
-- 版本：`1.7.8`
-- 已测试：macOS 26.3、Apple M4、Codex Desktop 26.715.21425
+- 版本：`1.8.0`
+- 静态与模拟测试环境：macOS 26.3、Apple M4；Codex Desktop 26.715.31925 的真实安装验收尚未执行
 - 主预设：`preset-codex-1907-deep`
 - 视图：QQ2007 深度仿制 / 原版 Codex
 - 旧的 `preset-codex-1907-compatible` 已移除
@@ -25,22 +25,14 @@
 
 ## 效果预览
 
-<p align="center">
-  <img src="docs/images/codex-qq-2007-preview.png" alt="Codex QQ 2007 深度仿制版实机效果" width="1000">
-</p>
-
-<p align="center">
-  <sub>macOS 实机截图：XP Luna 标题栏、QQ2007 工具栏、原生项目与输入区、Codex 好友和 QQ 秀。</sub>
-</p>
-
-> 这是一张包含 Codex 界面的效果截图，仅用于 README 展示，不能作为主题背景导入。可安装的纯背景位于 `macos/presets/preset-codex-1907-deep/`。
+当前发布快照与发行归档不包含真实 Codex 界面截图，避免项目名、任务标题、文件名或账号信息随新版本公开。此前上游 Git 历史曾包含已删除的界面截图，标准 fork 仍会保留这些历史对象；需要完全不带旧截图的仓库时，应另建 clean-history 独立仓库。安装后可用本地验证命令检查皮肤状态；可安装的纯背景位于 `macos/presets/preset-codex-1907-deep/`。
 
 ## 安装
 
 先正常启动一次 Codex，随后完全退出 Codex：
 
 ```bash
-git clone git@github.com:zhangjanice66/Codex-QQ-2007.git
+git clone https://github.com/leo919cc/Codex-QQ-2007.git
 cd Codex-QQ-2007/macos
 ./scripts/install-dream-skin-macos.sh --no-launch
 
@@ -82,9 +74,9 @@ cd Codex-QQ-2007/macos
 
 ```bash
 ~/.codex/codex-dream-skin-studio/scripts/personalize-codex-2007-macos.sh \
-  --nickname "张奈斯" \
-  --signature "别迷恋姐，姐只是个传说。" \
-  --level "LV07" \
+  --nickname "Codex 用户" \
+  --signature "保持好奇，持续构建。" \
+  --level "LV01" \
   --status online \
   --assistant "/path/to/pet.png" \
   --qq-show "/path/to/qq-show.png"
@@ -92,7 +84,7 @@ cd Codex-QQ-2007/macos
 
 所有参数均可单独使用。状态只接受 `online`、`busy`、`offline`。更多说明见 [Codex 2007 使用文档](./docs/CODEX-1907.md)。
 
-## 验证与恢复
+## 验证、恢复外观与卸载
 
 ```bash
 cd macos
@@ -103,6 +95,21 @@ npm test
 ./scripts/restore-dream-skin-macos.sh \
   --restore-base-theme --restart-codex
 ```
+
+上面的恢复命令及菜单栏里的「恢复官方外观（保留工具）」只恢复 Codex
+官方外观；换肤引擎、SwiftBar 插件、桌面入口和本机私有主题仍会保留，方便以后再次启用。
+
+需要完整卸载时，从已安装引擎执行：
+
+```bash
+~/.codex/codex-dream-skin-studio/scripts/restore-dream-skin-macos.sh \
+  --uninstall --restart-codex
+```
+
+`--uninstall` 会先恢复官方外观与原有 SwiftBar 插件目录设置，然后只删除项目拥有的
+`~/.codex/codex-dream-skin-studio`、SwiftBar 插件、带项目标记的桌面入口，以及
+`~/Library/Application Support/CodexDreamSkinStudio` 内的私有主题和图片。它不会卸载
+SwiftBar.app，也不会删除无项目标记的桌面文件。
 
 ## 目录
 
@@ -117,9 +124,11 @@ macos/menubar/          可选 SwiftBar 菜单栏入口
 
 ## 安全边界
 
-- CDP 仅监听 `127.0.0.1`，运行换肤时不要启动不可信的本机程序。
+- macOS 运行时使用只在父子进程间存在的 CDP pipe，不开放 localhost 调试端口，也没有 TCP/WebSocket 回退。
 - 不修改官方 Codex 二进制、安装包或签名。
-- 不读取或改写 API Key、Base URL 与模型供应商配置。
+- 不采集、不输出或改写 API Key、Base URL 与模型供应商配置；安装器只选择性备份 Codex 外观键。
+- 用户图片只在本机重编码；导入副本会移除 EXIF、XMP、GPS、注释和色彩配置等附加元数据，不保留外部原图副本。
+- 状态、日志和主题文件使用当前用户私有权限；验证只返回并记录布尔结果、计数与版本，不返回或保存页面文本、目标 URL/标题和界面截图。
 - 应用升级可能改变原生 DOM；升级后请先运行 Verify。
 
 ## 来源与许可

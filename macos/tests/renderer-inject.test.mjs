@@ -1366,8 +1366,8 @@ const interactionLifecycle = createFixture({
   appearance: "light",
   art: { safeArea: "left", taskMode: "ambient" },
   profile: {
-    nickname: "张奈斯",
-    signature: "别迷恋姐，姐只是个传说。",
+    nickname: "测试用户",
+    signature: "测试签名",
     level: "LV09",
     status: "busy",
   },
@@ -1386,9 +1386,9 @@ assert.equal(interactionLifecycle.attributes.get("data-ds2007-native-right-layou
   "A native structural right panel must not receive duplicate central padding.");
 assert.equal(interactionChrome.querySelector(".ds2007-native-tab-label").textContent, "代码审查",
   "The native right-dock tab must describe the active persistent Codex panel.");
-assert.equal(interactionChrome.querySelector(".ds2007-statusbar b").textContent, "张奈斯 LV09");
+assert.equal(interactionChrome.querySelector(".ds2007-statusbar b").textContent, "测试用户 LV09");
 assert.equal(interactionChrome.querySelector(".ds2007-profile-signature").textContent,
-  "别迷恋姐，姐只是个传说。");
+  "测试签名");
 assert.equal(interactionChrome.querySelector(".ds2007-status-current").textContent, "● 忙碌");
 assert.equal(interactionToolbar.listenerCount("click"), 1);
 assert.equal(interactionFriend.listenerCount("click"), 1);
@@ -1426,8 +1426,8 @@ vm.runInNewContext(interactionLifecycle.payloadFor({
   appearance: "light",
   art: { safeArea: "left", taskMode: "ambient" },
   profile: {
-    nickname: "张奈斯",
-    signature: "别迷恋姐，姐只是个传说。",
+    nickname: "测试用户",
+    signature: "测试签名",
     level: "LV09",
     status: "busy",
   },
@@ -1446,8 +1446,8 @@ vm.runInNewContext(interactionLifecycle.payloadFor({
   appearance: "light",
   art: { safeArea: "left", taskMode: "ambient" },
   profile: {
-    nickname: "张奈斯",
-    signature: "别迷恋姐，姐只是个传说。",
+    nickname: "测试用户",
+    signature: "测试签名",
     level: "LV09",
     status: "busy",
   },
@@ -1470,8 +1470,8 @@ vm.runInNewContext(interactionLifecycle.payloadFor({
   appearance: "light",
   art: { safeArea: "left", taskMode: "ambient" },
   profile: {
-    nickname: "张奈斯",
-    signature: "别迷恋姐，姐只是个传说。",
+    nickname: "测试用户",
+    signature: "测试签名",
     level: "LV09",
     status: "busy",
   },

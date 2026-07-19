@@ -9,3 +9,25 @@ docs/readme-preview.html
 release/
 runtime/
 .scratch/codex-2007-refinement/
+
+# Local credentials, signing identities, and private keys.
+.env
+.env.*
+!.env.example
+!.env.sample
+.secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.keychain
+*.keychain-db
+*.mobileprovision
+id_rsa*
+id_ed25519*
+id_ecdsa*
+id_dsa*
+credentials*.json
+service-account*.json

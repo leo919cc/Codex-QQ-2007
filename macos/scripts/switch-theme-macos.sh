@@ -1,6 +1,7 @@
 #!/bin/bash
 
-# Switch to a theme pack under themes/<id>/ — hot path when CDP is live.
+# Switch to a theme pack under themes/<id>/; the private controller watches
+# only this user-owned theme directory and re-verifies every change.
 
 set -euo pipefail
 . "$(cd "$(dirname "$0")" && pwd -P)/common-macos.sh"
@@ -22,11 +23,18 @@ esac
 [ "${#THEME_ID}" -le 80 ] || fail "Theme id is too long."
 
 ensure_state_root
+acquire_operation_lock
+trap 'release_operation_lock' EXIT
+[ ! -L "$THEME_DIR" ] || fail "The active theme directory must not be a symlink."
 THEMES_ROOT="$STATE_ROOT/themes"
 SRC="$THEMES_ROOT/$THEME_ID"
+[ ! -L "$THEMES_ROOT" ] && [ ! -L "$SRC" ] || fail "Theme library paths must not be symlinks."
 [ -d "$SRC" ] || fail "Theme not found: $THEME_ID"
 [ -f "$SRC/theme.json" ] || fail "theme.json missing in $THEME_ID"
 ensure_node_runtime
+if [ "$APPLY_NOW" != "true" ] && recorded_controller_is_running; then
+  fail "--no-apply cannot replace the live theme while the managed controller is running; pause it first."
+fi
 themes_root_real="$(cd "$THEMES_ROOT" && pwd -P)"
 src_real="$(cd "$SRC" && pwd -P)"
 case "$src_real/" in "$themes_root_real/"*) ;; *) fail "Theme directory escapes the saved theme library." ;; esac
@@ -40,7 +48,7 @@ progress "Switching..."
 
 stage="$(/usr/bin/mktemp -d "$STATE_ROOT/.theme-switch.XXXXXX")"
 cleanup_stage() { /bin/rm -rf "$stage"; }
-trap cleanup_stage EXIT
+trap 'cleanup_stage; release_operation_lock' EXIT
 /bin/mkdir -p "$THEME_DIR"
 /bin/chmod 700 "$stage"
 # Snapshot theme.json and its referenced image from stable, no-follow file
@@ -76,34 +84,31 @@ for entry in "$THEME_DIR/"*; do
   fi
 done
 /bin/rm -rf "$stage"
-trap - EXIT
+trap 'release_operation_lock' EXIT
 
 THEME_NAME="$("$NODE" -e 'try{const t=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(t.name||"")}catch{}' "$THEME_DIR/theme.json" 2>/dev/null || true)"
 [ -n "$THEME_NAME" ] || THEME_NAME="$THEME_ID"
+ACTIVE_THEME_ID="$("$NODE" -e 'const t=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(t.id)' "$THEME_DIR/theme.json")"
 
 if [ "$APPLY_NOW" != "true" ]; then
   progress "Ready: ${THEME_NAME} (not applied)"
   exit 0
 fi
 
-PORT=9341
-if [ -f "$STATE_PATH" ]; then
-  saved="$(state_field port 2>/dev/null || true)"
-  [ -n "${saved:-}" ] && PORT="$saved"
+if pipe_session_is_active; then
+  if wait_for_active_theme "$ACTIVE_THEME_ID" 20; then
+    progress "Done: ${THEME_NAME}"
+    exit 0
+  fi
+  alert_user "Theme changed but private-pipe verification failed."
+  exit 1
 fi
 
-# Hot path: CDP already open → seconds, not tens of seconds
-if hot_reapply_theme "$PORT" 8000; then
+progress "Starting private skin session..."
+if "$SCRIPT_DIR/start-dream-skin-macos.sh" --restart-existing; then
   progress "Done: ${THEME_NAME}"
   exit 0
 fi
 
-# Cold path only when debug port is missing
-progress "CDP not ready, full start..."
-if "$SCRIPT_DIR/start-dream-skin-macos.sh" --port "$PORT" --restart-existing; then
-  progress "Done: ${THEME_NAME}"
-  exit 0
-fi
-
-alert_user "Theme switched but inject failed. Click Apply Skin."
+alert_user "Theme switched but private-pipe verification failed. Click Apply Skin."
 exit 1

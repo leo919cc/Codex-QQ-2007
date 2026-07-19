@@ -13,30 +13,27 @@ done
 
 discover_codex_app
 require_macos_runtime
-[ -f "$CONFIG_PATH" ] || fail "Codex config not found: $CONFIG_PATH"
+ensure_state_root
+[ -f "$CONFIG_PATH" ] || fail "Codex config is missing."
 for required in \
   "$PROJECT_ROOT/assets/dream-skin.css" \
   "$PROJECT_ROOT/assets/renderer-inject.js" \
   "$PROJECT_ROOT/assets/theme.json" \
+  "$PROJECT_ROOT/scripts/cdp-pipe.mjs" \
+  "$PROJECT_ROOT/scripts/pipe-controller.mjs" \
   "$PROJECT_ROOT/scripts/injector.mjs"; do
-  [ -s "$required" ] || fail "Required project file is missing or empty: $required"
+  [ -s "$required" ] && [ ! -L "$required" ] || fail "A required engine file is missing or unsafe."
 done
 
 PAYLOAD_JSON="$("$NODE" "$INJECTOR" --check-payload --theme-dir "$THEME_DIR")"
-PORT=9341
-if [ -f "$STATE_PATH" ]; then
-  PORT="$(state_field port)"
-fi
 LIVE="false"
-if [ -f "$STATE_PATH" ] && verified_cdp_endpoint "$PORT"; then
-  "$NODE" "$INJECTOR" --verify --port "$PORT" --theme-dir "$THEME_DIR" --timeout-ms 12000 >/dev/null
-  LIVE="true"
-fi
-[ "$REQUIRE_LIVE" = "false" ] || [ "$LIVE" = "true" ] || fail "No verified live Dream Skin session is active."
+pipe_session_is_active && LIVE="true"
+[ "$REQUIRE_LIVE" = "false" ] || [ "$LIVE" = "true" ] \
+  || fail "No verified private-pipe Dream Skin session is active."
 
 "$NODE" -e '
   const payload = JSON.parse(process.argv[1]);
-  const result = {
+  console.log(JSON.stringify({
     pass: true,
     product: "Codex Dream Skin Studio",
     version: process.argv[2],
@@ -46,14 +43,13 @@ fi
     nodeVersion: process.argv[6],
     officialAppSignatureValid: true,
     modifiesAppAsar: false,
+    transport: "pipe",
     live: process.argv[7] === "true",
-    port: Number(process.argv[8]),
     theme: {
-      id: payload.themeId,
-      name: payload.themeName,
+      valid: payload.pass === true,
       imageBytes: payload.imageBytes,
       payloadBytes: payload.payloadBytes,
     },
-  };
-  console.log(JSON.stringify(result, null, 2));
-' "$PAYLOAD_JSON" "$SKIN_VERSION" "$(/usr/bin/uname -m)" "$CODEX_VERSION" "$CODEX_TEAM_ID" "$NODE_VERSION" "$LIVE" "$PORT"
+  }, null, 2));
+' "$PAYLOAD_JSON" "$SKIN_VERSION" "$(/usr/bin/uname -m)" "$CODEX_VERSION" \
+  "$CODEX_TEAM_ID" "$NODE_VERSION" "$LIVE"

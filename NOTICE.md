@@ -16,8 +16,8 @@ The generated files under `macos/presets/preset-codex-1907-deep/` are fictional 
 
 The bitmap sprite `macos/assets/qq2007-icons.png` is generated from project-original pixel primitives by `macos/scripts/generate-qq2007-icons.mjs`.
 
-`docs/images/codex-qq-2007-preview.png` is a user-authorized runtime screenshot included for repository documentation only. It contains application UI and must not be imported or redistributed as a theme background.
+Real Codex interface screenshots are not included in standalone archives or the current release snapshot because they may expose account, project, task, or file information. Earlier upstream Git history may still contain deleted screenshots, and a standard fork retains those historical objects.
 
 ## Runtime
 
-The project does not redistribute Codex Desktop or Node.js. It validates and uses the Node.js runtime signed and bundled inside the user's official Codex application. Theme injection uses a loopback-only Chromium DevTools Protocol endpoint and does not modify the official application bundle or code signature.
+The project does not redistribute Codex Desktop or Node.js. It validates and uses the Node.js runtime signed and bundled inside the user's official Codex application. Theme injection uses a parent-child Chromium DevTools Protocol pipe without a TCP or WebSocket fallback and does not modify the official application bundle or code signature.

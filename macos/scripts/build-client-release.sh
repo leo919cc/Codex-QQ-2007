@@ -2,24 +2,58 @@
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+REPO_ROOT="$(/usr/bin/git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null)" || {
+  /usr/bin/printf 'Client release builds require a Git worktree.\n' >&2
+  exit 1
+}
+[ "$ROOT" = "$REPO_ROOT/macos" ] || {
+  /usr/bin/printf 'Expected the engine at %s/macos, found %s.\n' "$REPO_ROOT" "$ROOT" >&2
+  exit 1
+}
+if ! /usr/bin/git -C "$REPO_ROOT" diff --quiet --exit-code -- || \
+   ! /usr/bin/git -C "$REPO_ROOT" diff --cached --quiet --exit-code --; then
+  /usr/bin/printf 'Refusing client release: commit or stash tracked changes first.\n' >&2
+  exit 1
+fi
+
+RELEASE_SOURCE_PATHS=(
+  macos docs/CODEX-1907.md NOTICE.md README.md .gitignore
+  .github/workflows/ci.yml
+)
+for source_path in "${RELEASE_SOURCE_PATHS[@]}"; do
+  /usr/bin/git -C "$REPO_ROOT" cat-file -e "HEAD:$source_path" 2>/dev/null || {
+    /usr/bin/printf 'Required release source is not tracked at HEAD: %s\n' "$source_path" >&2
+    exit 1
+  }
+done
+if /usr/bin/git -C "$REPO_ROOT" ls-tree -r HEAD -- "${RELEASE_SOURCE_PATHS[@]}" | \
+   /usr/bin/grep -Eq '^(120000|160000) '; then
+  /usr/bin/printf 'Refusing client release: the allowlisted source contains a symlink or submodule.\n' >&2
+  exit 1
+fi
+
 OUTPUT="${1:-$HOME/Desktop/Codex 主题编辑器.zip}"
 TMP="$(/usr/bin/mktemp -d /tmp/codex-dream-client.XXXXXX)"
+SOURCE_ROOT="$TMP/source"
 CLIENT_ROOT="$TMP/Codex 主题编辑器"
 ENGINE="$CLIENT_ROOT/.codex-dream-skin-studio"
 trap '/bin/rm -rf "$TMP"' EXIT
+/bin/mkdir -p "$SOURCE_ROOT" "$ENGINE"
+/usr/bin/git -C "$REPO_ROOT" archive --format=tar HEAD -- "${RELEASE_SOURCE_PATHS[@]}" | \
+  /usr/bin/tar -xf - -C "$SOURCE_ROOT"
+SOURCE_MACOS="$SOURCE_ROOT/macos"
+VERSION="$(/usr/bin/tr -d '[:space:]' < "$SOURCE_MACOS/VERSION")"
+[ -n "$VERSION" ] || {
+  /usr/bin/printf 'Tracked VERSION is empty.\n' >&2
+  exit 1
+}
 
-"$ROOT/tests/run-tests.sh"
-/bin/mkdir -p "$ENGINE"
-/usr/bin/rsync -a \
-  --exclude '.git/' \
-  --exclude '.DS_Store' \
-  --exclude 'release/' \
-  --exclude 'runtime/' \
-  "$ROOT/" "$ENGINE/"
+"$SOURCE_MACOS/tests/run-tests.sh"
+/bin/cp -R "$SOURCE_MACOS/." "$ENGINE/"
 
 # Keep the customer ZIP self-contained: bundle prompt docs and referenced
 # images, then translate repository paths for the hidden standalone engine.
-"$ROOT/scripts/prepare-standalone-docs.sh" "$ENGINE"
+"$SOURCE_MACOS/scripts/prepare-standalone-docs.sh" "$ENGINE"
 STANDALONE_README="$ENGINE/README.md"
 if [ -f "$STANDALONE_README" ]; then
   temporary="${STANDALONE_README}.standalone"
@@ -44,7 +78,7 @@ fi
   > "$CLIENT_ROOT/安装 Codex 主题编辑器.command"
 
 /usr/bin/printf '%s\n' \
-  'Codex 主题编辑器 1.7.8' \
+  "Codex 主题编辑器 $VERSION" \
   '' \
   '推荐方式：把这个完整 ZIP、你喜欢的图片和“给 Codex 的部署提示词.md”一起发给自己的 Codex。' \
   '' \
@@ -53,10 +87,9 @@ fi
   '不要只复制图片或 CSS。隐藏目录 .codex-dream-skin-studio 是完整运行引擎，请勿删除。' \
   > "$CLIENT_ROOT/使用说明.txt"
 
-/bin/cp "$ROOT/CLIENT_DEPLOY_PROMPT.md" "$CLIENT_ROOT/给 Codex 的部署提示词.md"
+/bin/cp "$SOURCE_MACOS/CLIENT_DEPLOY_PROMPT.md" "$CLIENT_ROOT/给 Codex 的部署提示词.md"
 /bin/chmod 755 "$CLIENT_ROOT/安装 Codex 主题编辑器.command"
 /bin/chmod 755 "$ENGINE"/*.command "$ENGINE"/scripts/*.sh "$ENGINE"/tests/*.sh
-/usr/bin/xattr -cr "$CLIENT_ROOT"
 /usr/bin/find "$CLIENT_ROOT" -type f \( -name '.DS_Store' -o -name '._*' \) -delete
 /bin/mkdir -p "$(dirname "$OUTPUT")"
 /bin/rm -f "$OUTPUT"

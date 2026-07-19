@@ -1,6 +1,16 @@
 #!/bin/bash
 
 set -euo pipefail
+
+# Keep the test runner itself from loading caller-supplied Node/OpenSSL/dynamic
+# loader hooks before the runtime scripts have a chance to sanitize them.
+unset NODE_OPTIONS NODE_PATH ELECTRON_RUN_AS_NODE
+unset NODE_REDIRECT_WARNINGS NODE_V8_COVERAGE
+unset DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH
+unset DYLD_FALLBACK_LIBRARY_PATH DYLD_FALLBACK_FRAMEWORK_PATH
+unset LD_PRELOAD LD_LIBRARY_PATH
+unset OPENSSL_CONF OPENSSL_MODULES OPENSSL_ENGINES
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 NODE="${NODE:-/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node}"
 [ -x "$NODE" ] || { printf 'Codex bundled Node.js was not found: %s\n' "$NODE" >&2; exit 1; }
@@ -48,7 +58,14 @@ fi
 
 "$NODE" "$ROOT/scripts/injector.mjs" --check-payload >/dev/null
 "$NODE" "$ROOT/tests/image-metadata.test.mjs"
+"$NODE" --test "$ROOT/tests/cdp-pipe.test.mjs"
 "$NODE" "$ROOT/tests/injector-bootstrap.test.mjs"
+"$NODE" --test "$ROOT/tests/managed-runtime.test.mjs"
+"$NODE" --test "$ROOT/tests/pipe-controller.test.mjs"
+"$NODE" "$ROOT/tests/lifecycle-hardening.test.mjs"
+"$NODE" "$ROOT/tests/privacy-hardening.test.mjs"
+"$NODE" "$ROOT/tests/supply-chain-policy.test.mjs"
+"$NODE" --test "$ROOT/tests/swiftbar-backup-security.test.mjs"
 "$NODE" "$ROOT/tests/renderer-inject.test.mjs"
 "$NODE" "$ROOT/tests/release-matrix.test.mjs"
 "$NODE" "$ROOT/tests/theme-stage.test.mjs"
@@ -58,12 +75,15 @@ for preset in "$ROOT"/presets/preset-*/; do
   [ -d "$preset" ] || continue
   PRESET_CHECK="$("$NODE" "$ROOT/scripts/injector.mjs" --check-payload --theme-dir "$preset")"
   "$NODE" -e '
+    const fs = require("node:fs");
     const v = JSON.parse(process.argv[1]);
-    if (!v.pass || !String(v.themeId).startsWith("preset-") || v.imageBytes < 1) process.exit(1);
-  ' "$PRESET_CHECK"
+    const theme = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+    if (!v.pass || !String(theme.id).startsWith("preset-") || v.imageBytes < 1) process.exit(1);
+  ' "$PRESET_CHECK" "$preset/theme.json"
 done
 
-TMP="$(/usr/bin/mktemp -d /tmp/codex-dream-skin-tests.XXXXXX)"
+TMP_RAW="$(/usr/bin/mktemp -d /tmp/codex-dream-skin-tests.XXXXXX)"
+TMP="$(cd "$TMP_RAW" && pwd -P)"
 TEST_INJECTOR_JOB_LABEL="com.openai.codex-dream-skin-studio.tests.$$"
 DUMMY_PID=""
 STATUS_PID=""
@@ -156,7 +176,7 @@ COMPACT_REPACK="$TMP/compact-repack"
 /usr/bin/grep -F -q 'cd /path/to/codex-dream-skin-studio' \
   "$COMPACT_ROOT/docs/CODEX-1907.md"
 /usr/bin/grep -F -q '`presets/preset-codex-1907-deep/`' "$COMPACT_ROOT/NOTICE.md"
-/usr/bin/grep -F -q 'is not included in this standalone archive' "$COMPACT_ROOT/NOTICE.md"
+/usr/bin/grep -F -q 'are not included in standalone archives' "$COMPACT_ROOT/NOTICE.md"
 /bin/mkdir -p "$COMPACT_ROOT/scripts"
 /bin/cp "$ROOT/scripts/prepare-standalone-docs.sh" "$COMPACT_ROOT/scripts/"
 "$COMPACT_ROOT/scripts/prepare-standalone-docs.sh" "$COMPACT_REPACK"
@@ -197,6 +217,7 @@ if /usr/bin/printf '%s\n' "$MENU_IMAGE_OUTPUT" | /usr/bin/grep -F -q 'bad'; then
 fi
 
 # seed_bundled_presets is idempotent and must never touch user custom-* packs.
+/bin/mkdir -p "$TMP/seed-home"
 /usr/bin/env HOME="$TMP/seed-home" /bin/bash -c '
   . "$1/scripts/common-macos.sh"
   ensure_state_root
@@ -216,6 +237,23 @@ fi
   seeded="$(/usr/bin/find "$themes" -maxdepth 1 -type d -name "preset-*" | /usr/bin/wc -l | /usr/bin/tr -d " ")"
   [ "$seeded" -ge 4 ] || exit 1
 ' _ "$ROOT"
+
+SEED_LINK_HOME="$TMP/seed-link-home"
+SEED_LINK_OUTSIDE="$TMP/seed-link-outside"
+/bin/mkdir -p "$SEED_LINK_HOME/Library/Application Support/CodexDreamSkinStudio" \
+  "$SEED_LINK_OUTSIDE"
+: > "$SEED_LINK_OUTSIDE/keep-me"
+/bin/ln -s "$SEED_LINK_OUTSIDE" \
+  "$SEED_LINK_HOME/Library/Application Support/CodexDreamSkinStudio/themes"
+if /usr/bin/env HOME="$SEED_LINK_HOME" /bin/bash -c '
+  . "$1/scripts/common-macos.sh"
+  ensure_state_root
+  seed_bundled_presets
+' _ "$ROOT" >/dev/null 2>&1; then
+  printf 'Preset seeding unexpectedly followed a symlinked themes root.\n' >&2
+  exit 1
+fi
+[ -f "$SEED_LINK_OUTSIDE/keep-me" ]
 
 # Theme switches stage files and publish theme.json last, preserving a complete
 # active pack while the watcher is running.
@@ -253,8 +291,8 @@ PERSONAL_STATE="$PERSONAL_HOME/Library/Application Support/CodexDreamSkinStudio"
 /bin/cp -R "$ROOT/presets/preset-codex-1907-deep" "$PERSONAL_STATE/themes/"
 /usr/bin/env HOME="$PERSONAL_HOME" NODE="$NODE" \
   "$ROOT/scripts/personalize-codex-2007-macos.sh" \
-  --nickname '张奈斯' \
-  --signature '别迷恋姐，姐只是个传说。' \
+  --nickname '测试用户' \
+  --signature '保持好奇，持续构建。' \
   --level 'LV09' \
   --status busy \
   --assistant "$ROOT/assets/portal-hero.png" \
@@ -264,10 +302,10 @@ PERSONAL_STATE="$PERSONAL_HOME/Library/Application Support/CodexDreamSkinStudio"
   const fs = require("node:fs");
   const path = require("node:path");
   const theme = JSON.parse(fs.readFileSync(path.join(process.argv[1], "preset-codex-1907-deep", "theme.json"), "utf8"));
-  if (theme.profile.nickname !== "张奈斯" || theme.profile.signature !== "别迷恋姐，姐只是个传说。" ||
+  if (theme.profile.nickname !== "测试用户" || theme.profile.signature !== "保持好奇，持续构建。" ||
       theme.profile.level !== "LV09" || theme.profile.status !== "busy") process.exit(1);
-  if (theme.tagline !== "别迷恋姐，姐只是个传说。" || theme.brandSubtitle !== "张奈斯 · 忙碌" ||
-      theme.statusText !== "张奈斯 · 忙碌 · LV09") process.exit(1);
+  if (theme.tagline !== "保持好奇，持续构建。" || theme.brandSubtitle !== "测试用户 · 忙碌" ||
+      theme.statusText !== "测试用户 · 忙碌 · LV09") process.exit(1);
   if (theme.decorations.assistant !== "assistant.png" || theme.decorations.qqShow !== "qq-show.png") process.exit(1);
 ' "$PERSONAL_STATE/themes"
 /usr/bin/env HOME="$PERSONAL_HOME" NODE="$NODE" \
@@ -275,8 +313,8 @@ PERSONAL_STATE="$PERSONAL_HOME/Library/Application Support/CodexDreamSkinStudio"
 "$NODE" -e '
   const fs = require("node:fs");
   const theme = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-  if (theme.id !== "preset-codex-1907-deep" || theme.profile.nickname !== "张奈斯" ||
-      theme.profile.signature !== "别迷恋姐，姐只是个传说。" || theme.profile.level !== "LV09" ||
+  if (theme.id !== "preset-codex-1907-deep" || theme.profile.nickname !== "测试用户" ||
+      theme.profile.signature !== "保持好奇，持续构建。" || theme.profile.level !== "LV09" ||
       theme.profile.status !== "busy") process.exit(1);
 ' "$PERSONAL_STATE/theme/theme.json"
 /usr/bin/cmp -s "$PERSONAL_STATE/theme/assistant.png" \
@@ -287,8 +325,10 @@ PERSONAL_STATUS_JSON="$(/usr/bin/env HOME="$PERSONAL_HOME" \
   "$ROOT/scripts/status-dream-skin-macos.sh" --json)"
 "$NODE" -e '
   const value = JSON.parse(process.argv[1]);
-  if (value.themeMode !== "deep" || value.profileNickname !== "张奈斯" ||
-      value.profileStatus !== "busy" || value.profileLevel !== "LV09") process.exit(1);
+  if (value.session !== "off" || value.themeConfigured !== true) process.exit(1);
+  for (const key of ["themeMode", "profileNickname", "profileStatus", "profileLevel"]) {
+    if (Object.hasOwn(value, key)) process.exit(1);
+  }
 ' "$PERSONAL_STATUS_JSON"
 /bin/cp "$PERSONAL_STATE/themes/preset-codex-1907-deep/theme.json" \
   "$PERSONAL_STATE/deep-theme.before"
@@ -376,14 +416,20 @@ if /usr/bin/env HOME="$PERSONAL_HOME" NODE="$NODE" \
   printf 'Codex 2007 personalization unexpectedly followed a symlinked preset directory.\n' >&2
   exit 1
 fi
+/bin/mv "$PERSONAL_STATE/themes" "$PERSONAL_STATE/themes-root-real"
+/bin/ln -s themes-root-real "$PERSONAL_STATE/themes"
+if "$NODE" "$ROOT/scripts/codex-2007-personalization.mjs" \
+  --themes-root "$PERSONAL_STATE/themes" --status offline >/dev/null 2>&1; then
+  printf 'Codex 2007 personalization unexpectedly followed a symlinked themes root.\n' >&2
+  exit 1
+fi
 
 RUNTIME_HOME="$TMP/runtime-home"
 RUNTIME_STATE_ROOT="$RUNTIME_HOME/Library/Application Support/CodexDreamSkinStudio"
 RUNTIME_STATE="$RUNTIME_STATE_ROOT/state.json"
 STATE_EVAL_MARKER="$TMP/state-eval-marker"
-# Bundle/exe must exist for restore to trust them (Codex.app→ChatGPT.app rename),
-# so build a real bundle whose name still carries spaces/quotes. Shell-injection
-# probing moves to the version field, which restore accepts verbatim.
+# State metadata is parsed as data and never evaluated as shell code, even when
+# paths and version text contain quotes or command-substitution syntax.
 EXPECTED_BUNDLE="$TMP/evil-root/Codex \"Skin\".app"
 EXPECTED_EXE="$EXPECTED_BUNDLE/Contents/MacOS/ChatGPT"
 EXPECTED_VERSION="1.1.2 \$(touch \"$STATE_EVAL_MARKER\") ; echo pwned"
@@ -396,198 +442,107 @@ EXPECTED_TEAM_ID="TEAM'ID"
   const [file, codexBundle, codexExe, codexVersion, codexTeamId] = process.argv.slice(1);
   fs.writeFileSync(file, `${JSON.stringify({ codexBundle, codexExe, codexVersion, codexTeamId })}\n`);
 ' "$RUNTIME_STATE" "$EXPECTED_BUNDLE" "$EXPECTED_EXE" "$EXPECTED_VERSION" "$EXPECTED_TEAM_ID"
+/bin/chmod 600 "$RUNTIME_STATE"
 /usr/bin/env -u NODE -u NODE_VERSION HOME="$RUNTIME_HOME" /bin/bash -c '
   . "$1/scripts/common-macos.sh"
-  ensure_node_runtime
-  [ "$CODEX_BUNDLE" = "$2" ]
-  [ "$CODEX_EXE" = "$3" ]
-  [ "$CODEX_VERSION" = "$4" ]
-  [ "$CODEX_TEAM_ID" = "$5" ]
-' _ "$ROOT" "$EXPECTED_BUNDLE" "$EXPECTED_EXE" "$EXPECTED_VERSION" "$EXPECTED_TEAM_ID"
+  NODE="$2"
+  [ "$(state_field codexBundle)" = "$3" ]
+  [ "$(state_field codexExe)" = "$4" ]
+  [ "$(state_field codexVersion)" = "$5" ]
+  [ "$(state_field codexTeamId)" = "$6" ]
+' _ "$ROOT" "$NODE" "$EXPECTED_BUNDLE" "$EXPECTED_EXE" "$EXPECTED_VERSION" "$EXPECTED_TEAM_ID"
 [ ! -e "$STATE_EVAL_MARKER" ] || {
   printf 'Runtime state values were evaluated as shell code.\n' >&2
   exit 1
 }
 
-# A reused live PID must never be killed or treated as a successfully stopped
-# injector when its command identity does not match the recorded watcher.
+# Caller-controlled Node and loader hooks must be cleared before any bundled
+# Node invocation made through common-macos.sh.
+HOOK_HOME="$TMP/hook-home"
+HOOK_MARKER="$TMP/node-options-marker"
+HOOK_FILE="$TMP/node-options-hook.cjs"
+/bin/mkdir -p "$HOOK_HOME"
+/usr/bin/printf '%s\n' \
+  'require("node:fs").writeFileSync(process.env.DREAM_SKIN_HOOK_MARKER, "executed")' \
+  > "$HOOK_FILE"
+if /usr/bin/env HOME="$HOOK_HOME" DREAM_SKIN_HOOK_MARKER="$HOOK_MARKER" \
+  NODE_OPTIONS="--require=$HOOK_FILE" /bin/bash -c '
+    . "$1/scripts/common-macos.sh"
+    "$2" -e "process.exit(0)"
+  ' _ "$ROOT" "$NODE"; then :; else
+  printf 'Sanitized Node invocation failed.\n' >&2
+  exit 1
+fi
+[ ! -e "$HOOK_MARKER" ] || { printf 'NODE_OPTIONS hook executed.\n' >&2; exit 1; }
+
+# The private lifecycle lock serializes start/pause/restore/install operations.
+LOCK_HOME="$TMP/lock-home"
+/bin/mkdir -p "$LOCK_HOME"
+/usr/bin/env HOME="$LOCK_HOME" /bin/bash -c '
+  . "$1/scripts/common-macos.sh"
+  acquire_operation_lock
+  /bin/bash -c '\''
+    . "$1/scripts/common-macos.sh"
+    acquire_operation_lock
+    [ "$OPERATION_LOCK_HELD" = "borrowed" ]
+    release_operation_lock
+  '\'' _ "$1"
+  /usr/bin/printf ready > "$2"
+  while [ ! -e "$3" ]; do /bin/sleep 0.02; done
+  release_operation_lock
+' _ "$ROOT" "$TMP/lock-ready" "$TMP/lock-stop" &
+DUMMY_PID="$!"
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -f "$TMP/lock-ready" ] && break; /bin/sleep 0.02; done
+[ -f "$TMP/lock-ready" ] || { printf 'Lifecycle lock fixture did not start.\n' >&2; exit 1; }
+if /usr/bin/env HOME="$LOCK_HOME" /bin/bash -c '
+  . "$1/scripts/common-macos.sh"
+  acquire_operation_lock
+' _ "$ROOT" >/dev/null 2>&1; then
+  printf 'Concurrent lifecycle operation unexpectedly acquired the lock.\n' >&2
+  exit 1
+fi
+: > "$TMP/lock-stop"
+wait "$DUMMY_PID"
+DUMMY_PID=""
+[ ! -e "$LOCK_HOME/Library/Application Support/CodexDreamSkinStudio/.operation-lock" ]
+
+# Exact cleanup must reject a symlinked parent rather than traversing it.
+REMOVE_HOME="$TMP/remove-home"
+REMOVE_OUTSIDE="$TMP/remove-outside"
+/bin/mkdir -p "$REMOVE_HOME" "$REMOVE_OUTSIDE/codex-dream-skin-studio"
+: > "$REMOVE_OUTSIDE/keep-me"
+/bin/ln -s "$REMOVE_OUTSIDE" "$REMOVE_HOME/.codex"
+if /usr/bin/env HOME="$REMOVE_HOME" /bin/bash -c '
+  . "$1/scripts/common-macos.sh"
+  remove_exact_owned_tree "$INSTALL_ROOT" "$HOME/.codex/codex-dream-skin-studio" "$HOME/.codex"
+' _ "$ROOT" >/dev/null 2>&1; then
+  printf 'Cleanup unexpectedly traversed a symlinked .codex parent.\n' >&2
+  exit 1
+fi
+[ -f "$REMOVE_OUTSIDE/keep-me" ]
+
+# Legacy schema-4 records are recognized as managed transitions so pause will
+# close and reopen Codex without the old debugging interface.
 STOP_HOME="$TMP/stop-home"
 STOP_STATE_ROOT="$STOP_HOME/Library/Application Support/CodexDreamSkinStudio"
 /bin/mkdir -p "$STOP_STATE_ROOT"
-"$NODE" -e 'process.on("SIGTERM", () => process.exit(0)); setTimeout(() => {}, 30000);' &
-DUMMY_PID="$!"
 "$NODE" -e '
   const fs = require("node:fs");
-  const [file, pid, node, injector] = process.argv.slice(1);
-  fs.writeFileSync(file, `${JSON.stringify({
-    port: 9341,
-    injectorPid: Number(pid),
-    injectorStartedAt: "not-the-real-start-time",
-    nodePath: node,
-    injectorPath: injector,
-  })}\n`);
-' "$STOP_STATE_ROOT/state.json" "$DUMMY_PID" "$NODE" "$ROOT/scripts/injector.mjs"
-/usr/bin/env HOME="$STOP_HOME" NODE="$NODE" /bin/bash -c '
-  . "$1/scripts/common-macos.sh"
-  INJECTOR_JOB_LABEL="$3"
-  if stop_recorded_injector 2>/dev/null; then exit 1; fi
-  /bin/kill -0 "$2"
-' _ "$ROOT" "$DUMMY_PID" "$TEST_INJECTOR_JOB_LABEL"
-
-# An incomplete live identity (even with a valid PID and port) must also fail
-# closed before any signal is sent.
-"$NODE" -e '
-  const fs = require("node:fs");
-  const [file, pid] = process.argv.slice(1);
-  fs.writeFileSync(file, `${JSON.stringify({ port: 9341, injectorPid: Number(pid) })}\n`);
-' "$STOP_STATE_ROOT/state.json" "$DUMMY_PID"
-/usr/bin/env HOME="$STOP_HOME" NODE="$NODE" /bin/bash -c '
-  . "$1/scripts/common-macos.sh"
-  INJECTOR_JOB_LABEL="$3"
-  if stop_recorded_injector 2>/dev/null; then exit 1; fi
-  /bin/kill -0 "$2"
-' _ "$ROOT" "$DUMMY_PID" "$TEST_INJECTOR_JOB_LABEL"
-
-# Restore a complete (but still intentionally mismatched) record before
-# ending the fixture so the dead-PID cleanup path remains testable.
-"$NODE" -e '
-  const fs = require("node:fs");
-  const [file, pid, node, injector] = process.argv.slice(1);
-  fs.writeFileSync(file, `${JSON.stringify({
-    port: 9341,
-    injectorPid: Number(pid),
-    injectorStartedAt: "not-the-real-start-time",
-    nodePath: node,
-    injectorPath: injector,
-  })}\n`);
-' "$STOP_STATE_ROOT/state.json" "$DUMMY_PID" "$NODE" "$ROOT/scripts/injector.mjs"
-/bin/kill -TERM "$DUMMY_PID" 2>/dev/null || true
-wait "$DUMMY_PID" 2>/dev/null || true
-DUMMY_PID=""
-
-# A genuinely dead recorded PID is safe to discard (and must not block a
-# subsequent start/restore operation).
-/usr/bin/env HOME="$STOP_HOME" NODE="$NODE" /bin/bash -c '
-  . "$1/scripts/common-macos.sh"
-  INJECTOR_JOB_LABEL="$2"
-  stop_recorded_injector
-' _ "$ROOT" "$TEST_INJECTOR_JOB_LABEL"
-
-# SwiftBar status must not call a live, reused PID "active" merely because
-# kill -0 succeeds.  A watcher state needs matching command/path/start data.
-STATUS_HOME="$TMP/status-home"
-STATUS_STATE_ROOT="$STATUS_HOME/Library/Application Support/CodexDreamSkinStudio"
-/bin/mkdir -p "$STATUS_STATE_ROOT"
-"$NODE" -e 'process.on("SIGTERM", () => process.exit(0)); setTimeout(() => {}, 30000);' &
-STATUS_PID="$!"
-"$NODE" -e '
-  const fs = require("node:fs");
-  const [file, pid] = process.argv.slice(1);
+  const [file, node, injector] = process.argv.slice(1);
   fs.writeFileSync(file, `${JSON.stringify({
     schemaVersion: 4,
-    session: "active",
-    port: 9341,
-    injectorPid: Number(pid),
-    injectorStartedAt: "not-the-real-start-time",
-    injectorPath: "/tmp/not-the-dream-skin-injector.mjs",
-    nodePath: "/tmp/not-the-codex-node",
-  })}\n`);
-' "$STATUS_STATE_ROOT/state.json" "$STATUS_PID"
-STATUS_JSON="$(/usr/bin/env HOME="$STATUS_HOME" "$ROOT/scripts/status-dream-skin-macos.sh" --json)"
-"$NODE" -e '
-  const value = JSON.parse(process.argv[1]);
-  if (value.session !== "stale" || value.injectorAlive !== false) process.exit(1);
-' "$STATUS_JSON"
-/bin/kill -TERM "$STATUS_PID" 2>/dev/null || true
-wait "$STATUS_PID" 2>/dev/null || true
-STATUS_PID=""
-
-# A near-prefix port (93410) must not satisfy the saved 9341 identity.  Use a
-# real bundled Node process so command/path/start checks pass and only the
-# token boundary distinguishes this case.
-STATUS_FAKE_INJECTOR="$TMP/status-fake-injector.mjs"
-/usr/bin/printf 'setTimeout(() => {}, 30000);\n' > "$STATUS_FAKE_INJECTOR"
-"$NODE" "$STATUS_FAKE_INJECTOR" --watch --port 93410 --theme-dir "$TMP" &
-STATUS_PID="$!"
-/bin/sleep 0.08
-STATUS_START="$(/bin/ps -p "$STATUS_PID" -o lstart= 2>/dev/null | /usr/bin/awk '{$1=$1; print}')"
-"$NODE" -e '
-  const fs = require("node:fs");
-  const [file, pid, node, injector, startedAt] = process.argv.slice(1);
-  fs.writeFileSync(file, `${JSON.stringify({
-    schemaVersion: 4,
-    session: "active",
-    port: 9341,
-    injectorPid: Number(pid),
-    injectorStartedAt: startedAt,
-    injectorPath: injector,
+    injectorPid: 999999,
+    injectorStartedAt: "dead",
     nodePath: node,
-  })}\n`);
-' "$STATUS_STATE_ROOT/state.json" "$STATUS_PID" "$NODE" "$STATUS_FAKE_INJECTOR" "$STATUS_START"
-STATUS_JSON="$(/usr/bin/env HOME="$STATUS_HOME" "$ROOT/scripts/status-dream-skin-macos.sh" --json)"
-"$NODE" -e '
-  const value = JSON.parse(process.argv[1]);
-  if (value.session !== "stale" || value.injectorAlive !== false) process.exit(1);
-' "$STATUS_JSON"
-/bin/kill -TERM "$STATUS_PID" 2>/dev/null || true
-wait "$STATUS_PID" 2>/dev/null || true
-STATUS_PID=""
-
-# The common stop path must reject a real watcher running on 19341 when the
-# saved state claims 1934, even though nodePath/injectorPath/start-time all
-# match. This exercises the signal gate directly (status has its own matcher).
-"$NODE" "$ROOT/scripts/injector.mjs" --watch --port 19341 --theme-dir "$ROOT/presets/preset-midnight-aurora" \
-  >"$TMP/near-prefix-injector.out" 2>&1 &
-WATCH_PID="$!"
-/bin/sleep 0.2
-WATCH_START="$(/bin/ps -p "$WATCH_PID" -o lstart= 2>/dev/null | /usr/bin/awk '{$1=$1; print}')"
-[ -n "$WATCH_START" ] || { printf 'Could not record near-prefix watcher start time.\n' >&2; exit 1; }
-"$NODE" -e '
-  const fs = require("node:fs");
-  const [file, pid, node, injector, startedAt] = process.argv.slice(1);
-  fs.writeFileSync(file, `${JSON.stringify({
-    schemaVersion: 4,
-    session: "active",
-    port: 1934,
-    injectorPid: Number(pid),
-    injectorStartedAt: startedAt,
     injectorPath: injector,
-    nodePath: node,
   })}\n`);
-' "$STOP_STATE_ROOT/state.json" "$WATCH_PID" "$NODE" "$ROOT/scripts/injector.mjs" "$WATCH_START"
-if /usr/bin/env HOME="$STOP_HOME" NODE="$NODE" /bin/bash -c '
+' "$STOP_STATE_ROOT/state.json" "$NODE" "$ROOT/scripts/injector.mjs"
+/bin/chmod 600 "$STOP_STATE_ROOT/state.json"
+/usr/bin/env HOME="$STOP_HOME" NODE="$NODE" /bin/bash -c '
   . "$1/scripts/common-macos.sh"
-  INJECTOR_JOB_LABEL="$2"
-  stop_recorded_injector 2>/dev/null
-' _ "$ROOT" "$TEST_INJECTOR_JOB_LABEL"; then
-  printf 'common stop unexpectedly accepted a near-prefix watcher port.\n' >&2
-  exit 1
-fi
-/bin/kill -0 "$WATCH_PID"
-/bin/kill -TERM "$WATCH_PID" 2>/dev/null || true
-wait "$WATCH_PID" 2>/dev/null || true
-WATCH_PID=""
-
-# A failed start must prove the recorded watcher stopped before deleting its
-# state; this static guard prevents the old launchctl-short-circuit cleanup.
-/usr/bin/grep -F -q 'set -Eeuo pipefail' "$ROOT/scripts/start-dream-skin-macos.sh"
-/usr/bin/grep -F -q 'if "$NODE" "$INJECTOR" --verify' \
-  "$ROOT/scripts/start-dream-skin-macos.sh"
-if /usr/bin/grep -F -q 'set +e' "$ROOT/scripts/start-dream-skin-macos.sh"; then
-  printf 'start script still disables errexit around expected verify retries.\n' >&2
-  exit 1
-fi
-/usr/bin/grep -F -q 'if ! stop_recorded_injector; then' \
-  "$ROOT/scripts/start-dream-skin-macos.sh"
-if /usr/bin/grep -F -q 'launchctl remove "$INJECTOR_JOB_LABEL" >/dev/null 2>&1 || /bin/kill -TERM "$INJECTOR_PID"' \
-  "$ROOT/scripts/start-dream-skin-macos.sh"; then
-  printf 'start script still deletes state without identity-bound injector cleanup.\n' >&2
-  exit 1
-fi
-if /usr/bin/grep -F -q 'index($0, "--port " port)' "$ROOT/scripts/common-macos.sh"; then
-  printf 'injector discovery still accepts a near-prefix port.\n' >&2
-  exit 1
-fi
+  RUNTIME_NODE="$2"
+  recorded_session_was_managed
+' _ "$ROOT" "$NODE"
 
 # Corrupt or structurally incomplete state must be preserved and fail closed;
 # otherwise pause/restore could overwrite evidence while a watcher survives.
@@ -596,11 +551,31 @@ for state_payload in '{' '{}'; do
   /bin/cp "$STOP_STATE_ROOT/state.json" "$STOP_STATE_ROOT/state.original"
   /usr/bin/env HOME="$STOP_HOME" NODE="$NODE" /bin/bash -c '
     . "$1/scripts/common-macos.sh"
-    INJECTOR_JOB_LABEL="$2"
-    if stop_recorded_injector 2>/dev/null; then exit 1; fi
-  ' _ "$ROOT" "$TEST_INJECTOR_JOB_LABEL"
+    RUNTIME_NODE="$2"
+    if stop_recorded_controller 2>/dev/null; then exit 1; fi
+  ' _ "$ROOT" "$NODE"
   /usr/bin/cmp -s "$STOP_STATE_ROOT/state.json" "$STOP_STATE_ROOT/state.original"
 done
+
+if /usr/bin/grep -R -n -E 'remote-debugging-port|--port|Page\.captureScreenshot|screenshot' \
+  "$ROOT/scripts" >/dev/null; then
+  printf 'Legacy TCP debugging or renderer-capture interfaces remain.\n' >&2
+  exit 1
+fi
+for live_mutator in switch-theme-macos.sh load-image-theme-macos.sh customize-theme-macos.sh; do
+  /usr/bin/grep -F -q 'recorded_controller_is_running' "$ROOT/scripts/$live_mutator" \
+    || { printf '%s lacks the live --no-apply guard.\n' "$live_mutator" >&2; exit 1; }
+done
+
+# Bash %q must round-trip hostile launcher paths as one inert argument.
+LAUNCHER_MARKER="$TMP/launcher-injection-marker"
+MALICIOUS_PATH="$TMP/engine \$(touch '$LAUNCHER_MARKER') \`touch '$LAUNCHER_MARKER'\`;semi"
+QUOTED_PATH="$(printf '%q' "$MALICIOUS_PATH")"
+QUOTE_FIXTURE="$TMP/quote-fixture.sh"
+/usr/bin/printf '#!/bin/bash\nexec /usr/bin/printf "%%s\\n" %s\n' "$QUOTED_PATH" > "$QUOTE_FIXTURE"
+/bin/chmod 700 "$QUOTE_FIXTURE"
+[ "$(/bin/bash "$QUOTE_FIXTURE")" = "$MALICIOUS_PATH" ]
+[ ! -e "$LAUNCHER_MARKER" ] || { printf 'Launcher quoting executed hostile input.\n' >&2; exit 1; }
 
 /bin/mkdir -p "$TMP/theme"
 /bin/cp "$ROOT/assets/portal-hero.png" "$TMP/theme/background.png"
@@ -616,7 +591,7 @@ PAYLOAD_JSON="$("$NODE" "$ROOT/scripts/injector.mjs" --check-payload --theme-dir
 ' "$TMP/theme/theme.json"
 "$NODE" -e '
   const value = JSON.parse(process.argv[1]);
-  if (!value.pass || value.themeName !== "测试主题" || value.imageBytes < 1) process.exit(1);
+  if (!value.pass || value.imageBytes < 1) process.exit(1);
   if (value.artMetadata?.width !== 2168 || value.artMetadata?.height !== 725) process.exit(1);
   if (!value.artMetadata.wide || value.artMetadata.aspect !== "ultrawide") process.exit(1);
   if (!Number.isFinite(value.timings?.buildMs) || value.timings.buildMs < 0) process.exit(1);
@@ -637,7 +612,7 @@ EXPLICIT_PAYLOAD_JSON="$(
   if (theme.appearance !== "dark") process.exit(1);
   if (theme.art?.focusX !== 0.12 || theme.art?.focusY !== 0.88) process.exit(1);
   if (theme.art?.safeArea !== "none" || theme.art?.taskMode !== "off") process.exit(1);
-  if (!payload.pass || payload.themeName !== "显式自适应主题") process.exit(1);
+  if (!payload.pass) process.exit(1);
 ' "$TMP/explicit-theme/theme.json" "$EXPLICIT_PAYLOAD_JSON"
 
 assert_write_theme_rejected() {
@@ -695,16 +670,8 @@ for invalid_case in appearance safe-area task-mode focus-x focus-y name-control;
     printf 'injector unexpectedly accepted invalid %s.\n' "$invalid_case" >&2
     exit 1
   fi
-  case "$invalid_case" in
-    appearance) EXPECTED_INVALID_FIELD='appearance' ;;
-    safe-area) EXPECTED_INVALID_FIELD='art.safeArea' ;;
-    task-mode) EXPECTED_INVALID_FIELD='art.taskMode' ;;
-    focus-x) EXPECTED_INVALID_FIELD='art.focusX' ;;
-    focus-y) EXPECTED_INVALID_FIELD='art.focusY' ;;
-    name-control) EXPECTED_INVALID_FIELD='name' ;;
-  esac
-  /usr/bin/printf '%s\n' "$INVALID_OUTPUT" | /usr/bin/grep -F -q \
-    "invalid $EXPECTED_INVALID_FIELD field"
+  [ "$INVALID_OUTPUT" = '[dream-skin] payload_check_failed' ] \
+    || { printf 'Injector leaked dynamic validation details.\n' >&2; exit 1; }
 done
 
 /bin/mkdir -p "$TMP/missing-theme"
@@ -714,8 +681,7 @@ if MISSING_THEME_OUTPUT="$(
   printf 'Explicit theme directory without theme.json unexpectedly passed.\n' >&2
   exit 1
 fi
-/usr/bin/printf '%s\n' "$MISSING_THEME_OUTPUT" | /usr/bin/grep -F -q \
-  "Explicit theme directory is missing theme.json: $TMP/missing-theme/theme.json"
+[ "$MISSING_THEME_OUTPUT" = '[dream-skin] payload_check_failed' ]
 
 # A theme config or image symlink may resolve only inside its own theme root.
 /bin/mkdir -p "$TMP/symlink-outside" "$TMP/symlink-image-theme" "$TMP/symlink-config-theme"
@@ -730,8 +696,7 @@ if SYMLINK_IMAGE_OUTPUT="$(
   printf 'Injector unexpectedly accepted a theme image symlink escaping its theme directory.\n' >&2
   exit 1
 fi
-/usr/bin/printf '%s\n' "$SYMLINK_IMAGE_OUTPUT" | /usr/bin/grep -F -q \
-  'Theme image must stay inside its theme directory'
+[ "$SYMLINK_IMAGE_OUTPUT" = '[dream-skin] payload_check_failed' ]
 /usr/bin/printf '%s\n' \
   '{"schemaVersion":1,"id":"symlink-config","name":"Symlink config","image":"background.png"}' \
   > "$TMP/symlink-outside/theme.json"
@@ -742,8 +707,7 @@ if SYMLINK_CONFIG_OUTPUT="$(
   printf 'Injector unexpectedly accepted a theme config symlink escaping its theme directory.\n' >&2
   exit 1
 fi
-/usr/bin/printf '%s\n' "$SYMLINK_CONFIG_OUTPUT" | /usr/bin/grep -F -q \
-  'Theme config must stay inside its theme directory'
+[ "$SYMLINK_CONFIG_OUTPUT" = '[dream-skin] payload_check_failed' ]
 
 # Exercise the dimension limit through the complete payload loader, not only
 # through the standalone metadata parser.
@@ -770,34 +734,84 @@ if OVERSIZED_DIMENSION_OUTPUT="$(
   printf 'Injector unexpectedly accepted an image over the dimension limit.\n' >&2
   exit 1
 fi
-/usr/bin/printf '%s\n' "$OVERSIZED_DIMENSION_OUTPUT" | /usr/bin/grep -F -q \
-  'invalid or exceeds the 16384px / 50MP safety limit'
+[ "$OVERSIZED_DIMENSION_OUTPUT" = '[dream-skin] payload_check_failed' ]
 
-# reset-demo must reject realpath aliases back into its own project, including
-# case aliases on the default case-insensitive macOS filesystem.
+# Sparse user-controlled art and decoration files over 16 MiB are rejected
+# before unbounded reads or base64 conversion.
+OVERSIZED_BYTES_THEME="$TMP/oversized-bytes-theme"
+/bin/mkdir -p "$OVERSIZED_BYTES_THEME"
+/bin/cp "$ROOT/assets/portal-hero.png" "$OVERSIZED_BYTES_THEME/background.png"
+"$NODE" -e '
+  const fs = require("node:fs");
+  const fd = fs.openSync(process.argv[1], "w", 0o600);
+  fs.ftruncateSync(fd, 16 * 1024 * 1024 + 1);
+  fs.closeSync(fd);
+' "$OVERSIZED_BYTES_THEME/assistant.png"
+/usr/bin/printf '%s\n' \
+  '{"schemaVersion":1,"id":"oversized-bytes","name":"Oversized","image":"background.png","mode":"deep","decorations":{"assistant":"assistant.png"}}' \
+  > "$OVERSIZED_BYTES_THEME/theme.json"
+if OVERSIZED_BYTES_OUTPUT="$(
+  "$NODE" "$ROOT/scripts/injector.mjs" --check-payload \
+    --theme-dir "$OVERSIZED_BYTES_THEME" 2>&1
+)"; then
+  printf 'Injector unexpectedly accepted an oversized user decoration.\n' >&2
+  exit 1
+fi
+[ "$OVERSIZED_BYTES_OUTPUT" = '[dream-skin] payload_check_failed' ]
+
+# reset-demo is restricted to its dedicated state directory and must never
+# recursively delete an arbitrary caller-provided path.
 RESET_FIXTURE="$TMP/Reset-Project"
 /bin/mkdir -p "$RESET_FIXTURE/scripts"
 /bin/cp "$ROOT/scripts/write-theme.mjs" "$RESET_FIXTURE/scripts/write-theme.mjs"
 : > "$RESET_FIXTURE/keep-me"
-/bin/ln -s "$RESET_FIXTURE" "$TMP/reset-project-link"
-if "$NODE" "$RESET_FIXTURE/scripts/write-theme.mjs" reset-demo \
-  --output-dir "$TMP/reset-project-link" >/dev/null 2>&1; then
-  printf 'reset-demo unexpectedly accepted a realpath alias to its project.\n' >&2
+RESET_PARENT_HOME="$TMP/reset-parent-home"
+/bin/mkdir -p "$RESET_PARENT_HOME/Library/Application Support"
+/bin/ln -s "$RESET_FIXTURE" \
+  "$RESET_PARENT_HOME/Library/Application Support/CodexDreamSkinStudio"
+if HOME="$RESET_PARENT_HOME" "$NODE" "$RESET_FIXTURE/scripts/write-theme.mjs" reset-demo \
+  --output-dir "$RESET_PARENT_HOME/Library/Application Support/CodexDreamSkinStudio/theme" \
+  >/dev/null 2>&1; then
+  printf 'reset-demo unexpectedly traversed a symlinked state-root parent.\n' >&2
   exit 1
 fi
 [ -f "$RESET_FIXTURE/keep-me" ]
-[ -L "$TMP/reset-project-link" ]
-RESET_CASE_ALIAS="$TMP/reset-project"
-if [ -f "$RESET_CASE_ALIAS/keep-me" ]; then
-  if "$NODE" "$RESET_FIXTURE/scripts/write-theme.mjs" reset-demo \
-    --output-dir "$RESET_CASE_ALIAS" >/dev/null 2>&1; then
-    printf 'reset-demo unexpectedly accepted a case alias to its project.\n' >&2
-    exit 1
-  fi
-  [ -f "$RESET_FIXTURE/keep-me" ]
+/bin/mkdir -p "$TMP/reset-home/Library/Application Support/CodexDreamSkinStudio"
+/bin/ln -s "$RESET_FIXTURE" \
+  "$TMP/reset-home/Library/Application Support/CodexDreamSkinStudio/theme"
+if HOME="$TMP/reset-home" "$NODE" "$RESET_FIXTURE/scripts/write-theme.mjs" reset-demo \
+  --output-dir "$TMP/reset-home/Library/Application Support/CodexDreamSkinStudio/theme" \
+  >/dev/null 2>&1; then
+  printf 'reset-demo unexpectedly accepted a symlink as its managed theme directory.\n' >&2
+  exit 1
 fi
-"$NODE" "$ROOT/scripts/write-theme.mjs" reset-demo --output-dir "$TMP/theme" >/dev/null
-[ ! -e "$TMP/theme" ]
+[ -f "$RESET_FIXTURE/keep-me" ]
+[ -L "$TMP/reset-home/Library/Application Support/CodexDreamSkinStudio/theme" ]
+
+/bin/rm "$TMP/reset-home/Library/Application Support/CodexDreamSkinStudio/theme"
+/bin/mkdir "$TMP/reset-home/Library/Application Support/CodexDreamSkinStudio/theme"
+: > "$TMP/reset-home/Library/Application Support/CodexDreamSkinStudio/theme/keep-me"
+/bin/mkdir "$TMP/reset-home/Library/Application Support/CodexDreamSkinStudio/theme/nested"
+if HOME="$TMP/reset-home" "$NODE" "$RESET_FIXTURE/scripts/write-theme.mjs" reset-demo \
+  --output-dir "$TMP/reset-home/Library/Application Support/CodexDreamSkinStudio/theme" \
+  >/dev/null 2>&1; then
+  printf 'reset-demo unexpectedly accepted nested content for recursive removal.\n' >&2
+  exit 1
+fi
+[ -f "$TMP/reset-home/Library/Application Support/CodexDreamSkinStudio/theme/keep-me" ]
+[ -d "$TMP/reset-home/Library/Application Support/CodexDreamSkinStudio/theme/nested" ]
+/bin/rmdir "$TMP/reset-home/Library/Application Support/CodexDreamSkinStudio/theme/nested"
+
+if HOME="$TMP/reset-home" "$NODE" "$RESET_FIXTURE/scripts/write-theme.mjs" reset-demo \
+  --output-dir "$TMP/theme" >/dev/null 2>&1; then
+  printf 'reset-demo unexpectedly accepted an arbitrary output directory.\n' >&2
+  exit 1
+fi
+[ -d "$TMP/theme" ]
+
+HOME="$TMP/reset-home" "$NODE" "$RESET_FIXTURE/scripts/write-theme.mjs" reset-demo \
+  --output-dir "$TMP/reset-home/Library/Application Support/CodexDreamSkinStudio/theme" >/dev/null
+[ ! -e "$TMP/reset-home/Library/Application Support/CodexDreamSkinStudio/theme" ]
 
 CONFIG="$TMP/config.toml"
 BACKUP="$TMP/theme-backup.json"
@@ -934,7 +948,12 @@ CRLF_BACKUP="$TMP/config-crlf-backup.json"
 "$NODE" "$ROOT/scripts/theme-config.mjs" restore "$CRLF_CONFIG" "$CRLF_BACKUP" >/dev/null
 /usr/bin/cmp -s "$CRLF_CONFIG" "$TMP/original-crlf.toml"
 
-/usr/bin/env -u HOME /bin/bash -c '. "$1/scripts/common-macos.sh"; [ -n "$HOME" ] && [ "$SKIN_VERSION" = "1.7.8" ]' _ "$ROOT"
-"$ROOT/scripts/doctor-macos.sh" >/dev/null
+/usr/bin/env -u HOME /bin/bash -c '. "$1/scripts/common-macos.sh"; [ -n "$HOME" ] && [ "$SKIN_VERSION" = "1.8.0" ]' _ "$ROOT"
+DOCTOR_HOME="$TMP/doctor-home"
+DOCTOR_THEME="$DOCTOR_HOME/Library/Application Support/CodexDreamSkinStudio/theme"
+/bin/mkdir -p "$DOCTOR_HOME/.codex" "$DOCTOR_THEME"
+/bin/cp -R "$ROOT/presets/preset-midnight-aurora/." "$DOCTOR_THEME/"
+/usr/bin/printf '%s\n' 'model = "gpt-5"' > "$DOCTOR_HOME/.codex/config.toml"
+/usr/bin/env HOME="$DOCTOR_HOME" "$ROOT/scripts/doctor-macos.sh" >/dev/null
 
 printf 'PASS: syntax, payload, bundled presets, preset seeding, runtime-state safety, custom-theme, config round-trips, HOME recovery, signature, and doctor checks.\n'

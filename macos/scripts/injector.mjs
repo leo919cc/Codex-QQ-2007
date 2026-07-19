@@ -1,226 +1,30 @@
 import fs from "node:fs/promises";
 import { constants as fsConstants, watch as watchFs } from "node:fs";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { CODEX_2007_ACCEPTANCE_PLAN } from "./codex-2007-acceptance-plan.mjs";
 import { readImageMetadata } from "./image-metadata.mjs";
 
 const scriptPath = fileURLToPath(import.meta.url);
 const here = path.dirname(scriptPath);
 const root = path.resolve(here, "..");
-const SKIN_VERSION = "1.7.8";
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
-const CDP_ID_PATTERN = /^[A-Za-z0-9._-]{1,200}$/;
+const SKIN_VERSION = "1.8.0";
 const MAX_ART_BYTES = 16 * 1024 * 1024;
 let staticPayloadAssets = null;
 
 function parseArgs(argv) {
-  const options = {
-    port: 9341,
-    mode: "watch",
-    timeoutMs: 30000,
-    screenshot: null,
-    matrixDir: null,
-    scenario: null,
-    sanitized: false,
-    lifecycleOutput: null,
-    reload: false,
-    themeDir: null,
-  };
+  const options = { mode: "check", themeDir: null };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--port") options.port = Number(argv[++i]);
-    else if (arg === "--once") options.mode = "once";
-    else if (arg === "--watch") options.mode = "watch";
-    else if (arg === "--verify") options.mode = "verify";
-    else if (arg === "--remove") options.mode = "remove";
-    else if (arg === "--check-payload") options.mode = "check";
-    else if (arg === "--matrix-dir") { options.mode = "matrix"; options.matrixDir = path.resolve(argv[++i]); }
-    else if (arg === "--scenario") options.scenario = argv[++i];
-    else if (arg === "--sanitized") options.sanitized = true;
-    else if (arg === "--lifecycle-smoke") options.mode = "lifecycle";
-    else if (arg === "--lifecycle-output") options.lifecycleOutput = path.resolve(argv[++i]);
-    else if (arg === "--timeout-ms") options.timeoutMs = Number(argv[++i]);
-    else if (arg === "--screenshot") options.screenshot = path.resolve(argv[++i]);
-    else if (arg === "--theme-dir") options.themeDir = path.resolve(argv[++i]);
-    else if (arg === "--reload") options.reload = true;
+    if (arg === "--check-payload") options.mode = "check";
+    else if (arg === "--theme-dir") {
+      const value = argv[++i];
+      if (!value) throw new Error("Missing value for --theme-dir");
+      options.themeDir = path.resolve(value);
+    }
     else throw new Error(`Unknown argument: ${arg}`);
   }
-  if (!Number.isInteger(options.port) || options.port < 1024 || options.port > 65535) {
-    throw new Error(`Invalid port: ${options.port}`);
-  }
-  if (!Number.isFinite(options.timeoutMs) || options.timeoutMs < 250 || options.timeoutMs > 120000) {
-    throw new Error(`Invalid timeout: ${options.timeoutMs}`);
-  }
-  if (options.mode === "matrix" && (!options.matrixDir || !options.sanitized ||
-    !CODEX_2007_ACCEPTANCE_PLAN.requiredEvidence.includes(options.scenario))) {
-    throw new Error("Matrix capture requires --matrix-dir, a planned --scenario, and --sanitized");
-  }
-  if (options.mode !== "matrix" && (options.matrixDir || options.scenario || options.sanitized)) {
-    throw new Error("Matrix arguments require --matrix-dir");
-  }
-  if (options.lifecycleOutput && options.mode !== "lifecycle") {
-    throw new Error("--lifecycle-output requires --lifecycle-smoke");
-  }
   return options;
-}
-
-function validatedDebuggerUrl(target, port) {
-  const url = new URL(target.webSocketDebuggerUrl);
-  const pathIsValid = /^\/devtools\/page\/[A-Za-z0-9._-]{1,200}$/.test(url.pathname);
-  if (
-    url.protocol !== "ws:" || !LOOPBACK_HOSTS.has(url.hostname) || Number(url.port) !== port
-    || url.username || url.password || url.search || url.hash || !pathIsValid
-  ) {
-    throw new Error("Rejected a CDP WebSocket URL outside the allowed loopback page endpoint shape");
-  }
-  return url.href;
-}
-
-function isValidCdpPageTarget(item, port) {
-  if (
-    item?.type !== "page" || !item.url?.startsWith("app://")
-    || typeof item.id !== "string" || !CDP_ID_PATTERN.test(item.id)
-    || !item.webSocketDebuggerUrl
-  ) return false;
-  try {
-    const debuggerUrl = new URL(validatedDebuggerUrl(item, port));
-    return debuggerUrl.pathname === `/devtools/page/${item.id}`;
-  } catch {
-    return false;
-  }
-}
-
-class CdpSession {
-  constructor(target, port) {
-    this.target = target;
-    this.ws = new WebSocket(validatedDebuggerUrl(target, port));
-    this.nextId = 1;
-    this.pending = new Map();
-    this.listeners = new Map();
-    this.closed = false;
-  }
-
-  async open() {
-    await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        try { this.ws.close(); } catch {}
-        reject(new Error("CDP WebSocket open timed out"));
-      }, 5000);
-      this.ws.addEventListener("open", () => { clearTimeout(timeout); resolve(); }, { once: true });
-      this.ws.addEventListener("error", () => { clearTimeout(timeout); reject(new Error("CDP WebSocket open failed")); }, { once: true });
-    });
-    this.ws.addEventListener("message", (event) => this.onMessage(event));
-    this.ws.addEventListener("error", () => this.close());
-    this.ws.addEventListener("close", () => {
-      this.closed = true;
-      for (const waiter of this.pending.values()) {
-        clearTimeout(waiter.timeout);
-        waiter.reject(new Error("CDP socket closed"));
-      }
-      this.pending.clear();
-    });
-    await this.send("Runtime.enable");
-    await this.send("Page.enable");
-    return this;
-  }
-
-  onMessage(event) {
-    let message;
-    try {
-      message = JSON.parse(String(event.data));
-    } catch {
-      this.close();
-      return;
-    }
-    if (!message || typeof message !== "object") {
-      this.close();
-      return;
-    }
-    if (message.id) {
-      const waiter = this.pending.get(message.id);
-      if (!waiter) return;
-      clearTimeout(waiter.timeout);
-      this.pending.delete(message.id);
-      if (message.error) waiter.reject(new Error(`${message.error.message} (${message.error.code})`));
-      else waiter.resolve(message.result);
-      return;
-    }
-    for (const listener of this.listeners.get(message.method) ?? []) {
-      try { listener(message.params ?? {}); } catch (error) {
-        console.error(`[dream-skin] CDP listener failed: ${error.message}`);
-      }
-    }
-  }
-
-  on(method, listener) {
-    const listeners = this.listeners.get(method) ?? [];
-    listeners.push(listener);
-    this.listeners.set(method, listeners);
-  }
-
-  send(method, params = {}, timeoutMs = 10000) {
-    if (this.closed) return Promise.reject(new Error("CDP session is closed"));
-    return new Promise((resolve, reject) => {
-      const id = this.nextId++;
-      const timeout = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`CDP command timed out: ${method}`));
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timeout });
-      try {
-        this.ws.send(JSON.stringify({ id, method, params }));
-      } catch (error) {
-        clearTimeout(timeout);
-        this.pending.delete(id);
-        reject(error);
-      }
-    });
-  }
-
-  async evaluate(expression) {
-    const result = await this.send("Runtime.evaluate", {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-      userGesture: false,
-    });
-    if (result.exceptionDetails) {
-      const detail = result.exceptionDetails.exception?.description ?? result.exceptionDetails.text;
-      throw new Error(`Renderer evaluation failed: ${detail}`);
-    }
-    return result.result?.value;
-  }
-
-  close() {
-    for (const waiter of this.pending.values()) {
-      clearTimeout(waiter.timeout);
-      waiter.reject(new Error("CDP session closed"));
-    }
-    this.pending.clear();
-    if (!this.closed) {
-      try { this.ws.close(); } catch {}
-    }
-    this.closed = true;
-  }
-}
-
-async function listAppTargets(port) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 2000);
-  try {
-    const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
-      redirect: "error",
-      signal: controller.signal,
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const targets = await response.json();
-    if (!Array.isArray(targets)) throw new Error("CDP target list was not an array");
-    return targets.filter((item) => isValidCdpPageTarget(item, port));
-  } finally {
-    clearTimeout(timeout);
-  }
 }
 
 async function probeSession(session) {
@@ -232,8 +36,6 @@ async function probeSession(session) {
       main: Boolean(document.querySelector('[role="main"]')),
     };
     return {
-      title: document.title,
-      href: location.href,
       markers,
       codex: markers.shell && markers.sidebar,
     };
@@ -251,39 +53,6 @@ async function waitForCodexProbe(session, timeoutMs = 1800) {
   return probe;
 }
 
-async function connectTarget(target, port) {
-  return new CdpSession(target, port).open();
-}
-
-async function connectCodexTargets(port, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  let lastError;
-  while (Date.now() < deadline) {
-    try {
-      const targets = await listAppTargets(port);
-      const connected = [];
-      for (const target of targets) {
-        let session;
-        try {
-          session = await connectTarget(target, port);
-          const probe = await probeSession(session);
-          if (probe?.codex) connected.push({ target, session, probe });
-          else session.close();
-        } catch (error) {
-          session?.close();
-          lastError = error;
-        }
-      }
-      if (connected.length) return connected;
-      lastError = new Error("No page matched the expected Codex shell markers");
-    } catch (error) {
-      lastError = error;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 350));
-  }
-  throw new Error(`No verified Codex renderer on 127.0.0.1:${port}: ${lastError?.message ?? "timed out"}`);
-}
-
 function assertContainedPath(rootPath, candidatePath, label) {
   const relative = path.relative(rootPath, candidatePath);
   if (
@@ -293,12 +62,36 @@ function assertContainedPath(rootPath, candidatePath, label) {
   throw new Error(`${label} must stay inside its theme directory`);
 }
 
+async function readStableOpenedFile(handle, before, encoding = null) {
+  if (!Number.isSafeInteger(before.size) || before.size < 1 || before.size > MAX_ART_BYTES) {
+    throw new Error("Refused an empty or oversized file");
+  }
+  const bytes = Buffer.alloc(before.size);
+  let offset = 0;
+  while (offset < bytes.length) {
+    const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+    if (bytesRead < 1) throw new Error("File changed or ended during a bounded read");
+    offset += bytesRead;
+  }
+  const after = await handle.stat();
+  if (!after.isFile() || after.dev !== before.dev || after.ino !== before.ino
+      || after.size !== before.size || after.mtimeMs !== before.mtimeMs
+      || after.ctimeMs !== before.ctimeMs) {
+    throw new Error("File changed during a bounded read");
+  }
+  return encoding ? bytes.toString(encoding) : bytes;
+}
+
 async function loadTheme(themeDir) {
   const requestedRoot = themeDir ?? path.join(root, "assets");
   const configPath = path.join(requestedRoot, "theme.json");
   let assetsRoot;
   let canonicalConfigPath;
   try {
+    const rootStat = await fs.lstat(requestedRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new Error("Theme directory must be a real directory");
+    }
     [assetsRoot, canonicalConfigPath] = await Promise.all([
       fs.realpath(requestedRoot),
       fs.realpath(configPath),
@@ -309,15 +102,31 @@ async function loadTheme(themeDir) {
     }
     throw error;
   }
+  if (assetsRoot !== path.resolve(requestedRoot) || canonicalConfigPath !== configPath) {
+    throw new Error("Theme directory and config must be canonical and must not use symlinks");
+  }
   assertContainedPath(assetsRoot, canonicalConfigPath, "Theme config");
   let config;
+  let configHandle;
   try {
-    config = await fs.readFile(canonicalConfigPath, "utf8");
+    const configStat = await fs.lstat(configPath);
+    if (configStat.isSymbolicLink() || !configStat.isFile() || configStat.size > 1_048_576) {
+      throw new Error("Theme config must be a small regular file");
+    }
+    configHandle = await fs.open(configPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    const openedStat = await configHandle.stat();
+    if (!openedStat.isFile() || openedStat.dev !== configStat.dev || openedStat.ino !== configStat.ino
+        || openedStat.size > 1_048_576) {
+      throw new Error("Theme config changed while opening");
+    }
+    config = await readStableOpenedFile(configHandle, configStat, "utf8");
   } catch (error) {
     if (themeDir && error.code === "ENOENT") {
       throw new Error(`Explicit theme directory is missing theme.json: ${configPath}`);
     }
     throw error;
+  } finally {
+    await configHandle?.close().catch(() => {});
   }
   const raw = JSON.parse(config);
   if (raw.schemaVersion !== 1 || typeof raw.image !== "string" || !raw.image) {
@@ -379,9 +188,9 @@ async function loadTheme(themeDir) {
   const rawProfile = raw.profile || {};
   const status = choice(rawProfile.status, "profile.status", ["online", "busy", "offline"]);
   const profile = {
-    nickname: text(rawProfile.nickname, "张奈斯", 40, "profile.nickname"),
-    signature: text(rawProfile.signature, "别迷恋姐，姐只是个传说。", 120, "profile.signature"),
-    level: text(rawProfile.level, "LV07", 16, "profile.level"),
+    nickname: text(rawProfile.nickname, "Codex 用户", 40, "profile.nickname"),
+    signature: text(rawProfile.signature, "保持好奇，持续构建。", 120, "profile.signature"),
+    level: text(rawProfile.level, "LV01", 16, "profile.level"),
     status: status || "online",
   };
   if (raw.decorations !== undefined && (!raw.decorations || typeof raw.decorations !== "object" || Array.isArray(raw.decorations))) {
@@ -434,11 +243,16 @@ async function loadTheme(themeDir) {
   const requestedImagePath = path.join(assetsRoot, theme.image);
   let imagePath;
   try {
+    const requestedImageStat = await fs.lstat(requestedImagePath);
+    if (requestedImageStat.isSymbolicLink() || !requestedImageStat.isFile()) {
+      throw new Error("Theme image must be a regular file, not a symlink");
+    }
     imagePath = await fs.realpath(requestedImagePath);
   } catch (error) {
     if (error.code === "ENOENT") throw new Error(`Theme image is missing: ${requestedImagePath}`);
     throw error;
   }
+  if (imagePath !== requestedImagePath) throw new Error("Theme image path must be canonical");
   assertContainedPath(assetsRoot, imagePath, "Theme image");
   const imageStat = await fs.stat(imagePath);
   const extension = path.extname(theme.image).toLowerCase();
@@ -464,17 +278,25 @@ async function loadTheme(themeDir) {
     ) {
       throw new Error(`Theme image must be a stable non-empty file no larger than ${MAX_ART_BYTES} bytes`);
     }
-    const art = await imageHandle.readFile();
+    const art = await readStableOpenedFile(imageHandle, openedStat);
     if (art.length < 1 || art.length > MAX_ART_BYTES) {
       throw new Error(`Theme image must be a non-empty file no larger than ${MAX_ART_BYTES} bytes`);
     }
     const decorationAssets = {};
     for (const [key, fileName] of Object.entries(decorations)) {
       const requestedPath = path.join(assetsRoot, fileName);
+      const requestedStat = await fs.lstat(requestedPath).catch((error) => {
+        if (error.code === "ENOENT") throw new Error(`Theme decoration is missing: ${requestedPath}`);
+        throw error;
+      });
+      if (requestedStat.isSymbolicLink() || !requestedStat.isFile()) {
+        throw new Error(`Theme decoration ${key} must be a regular file, not a symlink`);
+      }
       const assetPath = await fs.realpath(requestedPath).catch((error) => {
         if (error.code === "ENOENT") throw new Error(`Theme decoration is missing: ${requestedPath}`);
         throw error;
       });
+      if (assetPath !== requestedPath) throw new Error(`Theme decoration ${key} path must be canonical`);
       assertContainedPath(assetsRoot, assetPath, `Theme decoration ${key}`);
       const assetExtension = path.extname(fileName).toLowerCase();
       if (![".png", ".jpg", ".jpeg", ".webp"].includes(assetExtension)) {
@@ -489,7 +311,7 @@ async function loadTheme(themeDir) {
           || assetStat.dev !== openedStat.dev || assetStat.ino !== openedStat.ino
           || openedStat.size < 1 || openedStat.size > MAX_ART_BYTES
         ) throw new Error(`Theme decoration ${key} must be a stable non-empty file no larger than ${MAX_ART_BYTES} bytes`);
-        const bytes = await handle.readFile();
+        const bytes = await readStableOpenedFile(handle, openedStat);
         decorationAssets[key] = { bytes, extension: assetExtension };
       } finally {
         await handle.close();
@@ -501,15 +323,35 @@ async function loadTheme(themeDir) {
   }
 }
 
+async function readStaticRegularFile(filePath, encoding = null) {
+  const canonical = await fs.realpath(filePath);
+  if (canonical !== filePath) throw new Error("Static engine assets must not use symlinks");
+  const before = await fs.lstat(filePath);
+  if (!before.isFile() || before.isSymbolicLink() || before.size < 1 || before.size > MAX_ART_BYTES) {
+    throw new Error("Static engine asset must be a bounded regular file");
+  }
+  const handle = await fs.open(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino
+        || opened.size !== before.size) {
+      throw new Error("Static engine asset changed while opening");
+    }
+    return await readStableOpenedFile(handle, opened, encoding);
+  } finally {
+    await handle.close();
+  }
+}
+
 async function loadStaticPayloadAssets() {
   const cacheHit = Boolean(staticPayloadAssets);
   if (!staticPayloadAssets) {
     staticPayloadAssets = Promise.all([
-      fs.readFile(path.join(root, "assets", "dream-skin.css"), "utf8"),
-      fs.readFile(path.join(root, "assets", "renderer-inject.js"), "utf8"),
-      fs.readFile(path.join(root, "assets", "qq2007-icons.png")),
-      fs.readFile(path.join(root, "presets", "preset-codex-1907-deep", "assistant.png")),
-      fs.readFile(path.join(root, "presets", "preset-codex-1907-deep", "qq-show.png")),
+      readStaticRegularFile(path.join(root, "assets", "dream-skin.css"), "utf8"),
+      readStaticRegularFile(path.join(root, "assets", "renderer-inject.js"), "utf8"),
+      readStaticRegularFile(path.join(root, "assets", "qq2007-icons.png")),
+      readStaticRegularFile(path.join(root, "presets", "preset-codex-1907-deep", "assistant.png")),
+      readStaticRegularFile(path.join(root, "presets", "preset-codex-1907-deep", "qq-show.png")),
     ]).catch((error) => {
       staticPayloadAssets = null;
       throw error;
@@ -534,10 +376,6 @@ async function loadStaticPayloadAssets() {
       qqShow: { bytes: qqShow, extension: ".png" },
     },
   };
-}
-
-function invalidateStaticPayloadAssets() {
-  staticPayloadAssets = null;
 }
 
 async function loadPayload(themeDir) {
@@ -702,6 +540,8 @@ async function verifySession(session) {
     const appRootNode = document.querySelector('.ds2007-app-root');
     const toolbarLabels = [...(toolbarNode?.querySelectorAll(':scope > button[data-nav] span') ?? [])]
       .map((node) => (node.textContent || '').trim());
+    const toolbarLabelsPass = JSON.stringify(toolbarLabels) ===
+      JSON.stringify(['新建任务', '已安排', '插件', '站点', '拉取请求', '聊天', '换肤']);
     const toolbarActions = [...(toolbarNode?.querySelectorAll(':scope > button[data-nav]') ?? [])]
       .map((node) => {
         const item = box(node);
@@ -716,7 +556,7 @@ async function verifySession(session) {
         if (!item?.visible) return null;
         const hit = document.elementFromPoint(item.x + item.width / 2, item.y + item.height / 2)
           ?.closest?.('button, a, [role="button"]');
-        return { ...item, label: node.getAttribute?.('aria-label') || '', clickable: hit === node };
+        return { ...item, clickable: hit === node };
       }).filter(Boolean);
     const protectedHeaderBoxes = [
       ...nativeHeaderActions,
@@ -872,7 +712,6 @@ async function verifySession(session) {
       })
       .map((node) => ({
         kind,
-        text: (node.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120),
         ...contrastOnWhite(node),
       })));
     const shell = box(shellNode);
@@ -962,6 +801,11 @@ async function verifySession(session) {
       : homeRoute ? 'home'
       : threadScrollNode ? 'task'
       : 'project';
+    const titlePrefixPass = (titleTextNode?.textContent || '').trim().startsWith('Codex 2007 - ');
+    const friendText = (friendsNode?.textContent || '').replace(/\\s+/g, ' ').trim();
+    const friendTextPass = ['Codex小蓝', 'LV07', '代码有问题？找我！', '我是你的智能伙伴Codex',
+      '消息', '收藏', '群组', '文件', '我的好友', '智能伙伴', '离线好友', '在线']
+      .every((text) => friendText.includes(text));
     const result = {
       installed: document.documentElement.classList.contains('codex-dream-skin'),
       version: window.__CODEX_DREAM_SKIN_STATE__?.version ?? null,
@@ -986,7 +830,6 @@ async function verifySession(session) {
         appRootBackgroundSize: appRootStyle.backgroundSize,
         panels: panelMaterials,
       },
-      profileText: (document.querySelector('.ds2007-statusbar')?.textContent || '').replace(/\\s+/g, ' ').trim(),
       homeRoute: Boolean(homeRoute),
       homePresent: Boolean(home),
       hero,
@@ -994,10 +837,10 @@ async function verifySession(session) {
       visibleCardCount: visibleCards.length,
       projectButton,
       titlebar: box(titlebarNode),
-      titleText: (titleTextNode?.textContent || '').trim(),
+      titlePrefixPass,
       titleTextBox: box(titleTextNode),
       toolbar: box(toolbarNode),
-      toolbarLabels,
+      toolbarLabelsPass,
       toolbarActions,
       sidebarGlobalNavSources,
       sidebarPanelCount: sidebarNodes.filter((node) => box(node)?.visible).length,
@@ -1037,8 +880,6 @@ async function verifySession(session) {
       sidebarProjectTitle: box(firstProjectTitleNode),
       sidebarThreadTitle: box(firstThreadTitleNode),
       nativeTaskTitle: box(nativeTaskTitleNode),
-      nativeTaskTitleText: (nativeTaskTitleNode?.textContent || '').trim(),
-      nativeProjectLabel,
       routeKind,
       threadScroll: {
         ...box(threadScrollNode),
@@ -1069,8 +910,6 @@ async function verifySession(session) {
         voice: actionState(composerVoiceNode, 'button'),
         send: actionState(composerSendNode, 'button'),
       },
-      composerDraftText: (composerEditorNode?.innerText || composerEditorNode?.textContent || '').trim(),
-      composerModelText: (composerModelNode?.innerText || composerModelNode?.textContent || '').replace(/\\s+/g, ' ').trim(),
       lastNativeTurn: box(lastNativeTurnNode),
       nativeTurnCount: nativeTurnNodes.length,
       nativeUserTurnCount: threadScrollNode?.querySelectorAll('[data-local-conversation-user-anchor]').length ?? 0,
@@ -1166,7 +1005,7 @@ async function verifySession(session) {
         collapse: actionState(friendCollapseNode, 'button'),
         close: actionState(friendCloseNode, 'button'),
       },
-      friendText: (friendsNode?.textContent || '').replace(/\\s+/g, ' ').trim(),
+      friendTextPass,
       bodyGridColumns: getComputedStyle(document.body).gridTemplateColumns,
       statusbar,
       viewport: { width: innerWidth, height: innerHeight },
@@ -1211,9 +1050,6 @@ async function verifySession(session) {
     const nativeRightOpen = result.nativeRightState === 'open';
     const rightColumnWidth = Number.parseFloat(result.bodyGridColumns.trim().split(/\\s+/).at(-1));
     const nativeRightGridPass = !nativeRightOpen || Math.abs(rightColumnWidth - 28) <= 1;
-    const friendTextPass = ['Codex小蓝', 'LV07', '代码有问题？找我！', '我是你的智能伙伴Codex',
-      '消息', '收藏', '群组', '文件', '我的好友', '智能伙伴', '离线好友', '在线']
-      .every((text) => result.friendText.includes(text));
     const friendMediaPass = result.friendPet?.visible && result.friendQqShow?.visible &&
       result.friendQqShowImage?.visible && result.friendPet.overflow === 'hidden' &&
       result.friendQqShow.overflow === 'hidden' &&
@@ -1243,8 +1079,7 @@ async function verifySession(session) {
       a.x < b.x + b.width && a.x + a.width > b.x &&
       a.y < b.y + b.height && a.y + a.height > b.y);
     const framePass = !qq2007Mode || (
-      result.titleText.startsWith('Codex 2007 - ') && Boolean(result.titleTextBox?.visible) &&
-      JSON.stringify(result.toolbarLabels) === JSON.stringify(['新建任务', '已安排', '插件', '站点', '拉取请求', '聊天', '换肤']) &&
+      result.titlePrefixPass && Boolean(result.titleTextBox?.visible) && result.toolbarLabelsPass &&
       result.toolbarActions.length === 7 && result.toolbarActions.every((item) => item.clickable) &&
       result.sidebarGlobalNavSources.length >= 5 && result.sidebarGlobalNavSources.every((item) => !item.visible) &&
       Boolean(result.titlebar?.visible) && Boolean(result.toolbar?.visible) && Boolean(result.appRoot?.visible) &&
@@ -1340,7 +1175,48 @@ async function verifySession(session) {
       suggestionCardsOptional: result.homeRoute && result.visibleCardCount === 0,
       sidebarRowsOptionalWhenCollapsed: result.sidebarProjectCount === 0 || result.sidebarThreadCount === 0,
     };
-    return result;
+    return {
+      schemaVersion: 1,
+      privacySafe: true,
+      pass: result.pass === true,
+      routeKind,
+      styleCount: result.styleCount,
+      chromeCount: result.chromeCount,
+      themeRegionCount: result.themeRegionCount,
+      viewport: {
+        width: result.viewport.width,
+        height: result.viewport.height,
+      },
+      documentOverflow: {
+        x: result.documentOverflow.x,
+        y: result.documentOverflow.y,
+      },
+      counts: {
+        visibleThemeRegions: result.visibleThemeRegionCount,
+        bitmapIcons: result.bitmapIconCount,
+        sidebarProjects: result.sidebarProjectCount,
+        sidebarThreads: result.sidebarThreadCount,
+        nativeTurns: result.nativeTurnCount,
+        visibleNativeTurns: result.visibleNativeTurnCount,
+        semanticCodeBlocks: result.semanticCodeCount,
+        visibleContentAssets: result.visibleContentAssets.length,
+      },
+      checks: {
+        mode: result.modePass === true,
+        composer: result.composerPass === true,
+        friends: result.friendPass === true,
+        sidebar: result.sidebarPass === true,
+        conversation: result.conversationPass === true,
+        conversationLegibility: result.conversationLegibilityPass === true,
+        visual: result.visualPass === true,
+      },
+      optional: {
+        projectButtonMissing: result.softNotes.projectButtonOptional,
+        composerMissingOutsideTask: result.softNotes.composerOptionalOnNonTaskRoutes,
+        suggestionCardsMissing: result.softNotes.suggestionCardsOptional,
+        sidebarRowsCollapsed: result.softNotes.sidebarRowsOptionalWhenCollapsed,
+      },
+    };
   })()`);
 }
 
@@ -1350,554 +1226,287 @@ async function waitForVerifiedSession(session, timeoutMs) {
   while (Date.now() < deadline) {
     lastResult = await verifySession(session);
     if (lastResult.pass) return lastResult;
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await new Promise((resolve) => setTimeout(
+      resolve,
+      Math.min(100, Math.max(1, deadline - Date.now())),
+    ));
   }
   return lastResult;
 }
 
-const ACCEPTANCE_REDACTION_ID = "codex-2007-acceptance-redaction";
-const ACCEPTANCE_REDACTION_CSS = `
-  [data-turn-key],
-  [data-app-action-sidebar-project-row] [class*="text"],
-  [data-app-action-sidebar-thread-row] [class*="text"],
-  main.main-surface > header.app-header-tint span.min-w-0.truncate,
-  .ds2007-conversation-label,
-  .ds2007-window-title,
-  aside.app-shell-left-panel button[aria-label="打开个人资料菜单"],
-  aside.app-shell-left-panel button[aria-label="Open profile menu"] {
-    filter: blur(6px) !important;
-  }
-`;
-
-async function setAcceptanceRedaction(session, enabled) {
-  await session.evaluate(`(() => {
-    const id = ${JSON.stringify(ACCEPTANCE_REDACTION_ID)};
-    document.getElementById(id)?.remove();
-    if (!${JSON.stringify(enabled)}) return;
-    const style = document.createElement('style');
-    style.id = id;
-    style.textContent = ${JSON.stringify(ACCEPTANCE_REDACTION_CSS)};
-    document.head.appendChild(style);
-  })()`);
-}
-
-async function capture(session, outputPath, sanitized = false) {
-  await fs.mkdir(path.dirname(outputPath), { recursive: true });
-  if (sanitized) await setAcceptanceRedaction(session, true);
-  try {
-    const bestEffortInput = async (method, params) => {
-      try {
-        await session.send(method, params, 750);
-      } catch {
-        // Screenshot capture is still valid when a renderer omits the Input domain.
-      }
-    };
-    await bestEffortInput("Input.dispatchKeyEvent", {
-      type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27,
-    });
-    await bestEffortInput("Input.dispatchKeyEvent", {
-      type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27,
-    });
-    const viewport = await session.evaluate("({ width: innerWidth, height: innerHeight })");
-    await bestEffortInput("Input.dispatchMouseEvent", {
-      type: "mouseMoved",
-      x: Math.round(viewport.width * 0.64),
-      y: Math.round(viewport.height * 0.62),
-      button: "none",
-    });
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    const result = await session.send("Page.captureScreenshot", {
-      format: "png",
-      fromSurface: true,
-      captureBeyondViewport: false,
-    });
-    await fs.writeFile(outputPath, Buffer.from(result.data, "base64"));
-  } finally {
-    if (sanitized) await setAcceptanceRedaction(session, false);
-  }
-}
-
-async function writeJsonEvidence(outputPath, value) {
-  await fs.mkdir(path.dirname(outputPath), { recursive: true });
-  const temporaryPath = `${outputPath}.${randomUUID()}.tmp`;
-  try {
-    await fs.writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, { flag: "wx" });
-    await fs.rename(temporaryPath, outputPath);
-  } finally {
-    await fs.rm(temporaryPath, { force: true }).catch(() => {});
-  }
-}
-
-async function setNativeRightPanel(session, open) {
-  return session.evaluate(`(() => {
-    const root = document.documentElement;
-    const isOpen = () => root.getAttribute('data-ds2007-native-right') === 'open';
-    if (isOpen() === ${JSON.stringify(open)}) return true;
-    const button = document.querySelector(
-      'button[aria-label="切换摘要"], button[aria-label="Toggle summary"]',
-    );
-    if (!button) return false;
-    button.click();
-    return true;
-  })()`);
-}
-
-async function setAcceptanceSkinView(session, view) {
-  return session.evaluate(`(() => {
-    const root = document.documentElement;
-    const current = root.getAttribute('data-ds2007-view') === 'native' ? 'native' : 'deep';
-    if (current === ${JSON.stringify(view)}) return true;
-    const button = current === 'native'
-      ? document.querySelector('.ds2007-native-skin-toggle')
-      : [...document.querySelectorAll('.ds2007-toolbar button[data-nav]')]
-        .find((node) => node.getAttribute('data-nav') === '换肤');
-    if (!button) return false;
-    button.click();
-    return true;
-  })()`);
-}
-
-async function verifyNativeSkinView(session) {
-  return session.evaluate(`(() => {
-    const root = document.documentElement;
-    const shell = document.querySelector('main.main-surface');
-    const sidebar = document.querySelector('aside.app-shell-left-panel');
-    const composer = document.querySelector('.composer-surface-chrome');
-    const recovery = document.querySelector('.ds2007-native-skin-toggle');
-    const visible = (node) => {
-      if (!node) return false;
-      const box = node.getBoundingClientRect();
-      const style = getComputedStyle(node);
-      return box.width > 0 && box.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-    };
-    const homeIndicator = document.querySelector('[data-testid="home-icon"]');
-    const homeSignal = homeIndicator ?? document.querySelector('[data-feature="game-source"]') ??
-      document.querySelector('.group\\\\/home-suggestions');
-    const routeKind = homeSignal?.closest('[role="main"]')
-      ? 'home' : shell?.querySelector('.thread-scroll-container') ? 'task' : 'project';
-    const documentOverflow = {
-      x: root.scrollWidth > root.clientWidth,
-      y: root.scrollHeight > root.clientHeight,
-    };
-    const pass = root.getAttribute('data-ds2007-view') === 'native' &&
-      !root.classList.contains('codex-dream-skin') && visible(shell) && visible(sidebar) &&
-      visible(recovery) && Boolean(composer) && !documentOverflow.x && !documentOverflow.y;
-    return { pass, routeKind, documentOverflow, shellVisible: visible(shell),
-      sidebarVisible: visible(sidebar), composerPresent: Boolean(composer), recoveryVisible: visible(recovery) };
-  })()`);
-}
-
-async function runAcceptanceMatrix(options) {
-  const connected = await connectCodexTargets(options.port, options.timeoutMs);
-  const [{ session }, ...unused] = connected;
-  unused.forEach((item) => item.session.close());
-  const loaded = await loadPayload(options.themeDir);
-  const expectedMode = options.scenario.startsWith("native-") ? "native" : "deep";
-  const expectedThemeMode = "deep";
-  const expectedRoute = options.scenario.slice(options.scenario.indexOf("-") + 1);
-  const cases = [];
-  let route = null;
-  let panelChanged = false;
-
-  try {
-    if (loaded.theme.mode !== expectedThemeMode) {
-      throw new Error(`${options.scenario} requires a ${expectedThemeMode} theme`);
-    }
-    await applyToSession(session, loaded.payload);
-    if (!await setAcceptanceSkinView(session, expectedMode)) {
-      throw new Error(`Could not switch acceptance view to ${expectedMode}`);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    if (expectedRoute === "native-right") {
-      const wasOpen = await session.evaluate(
-        "document.documentElement.getAttribute('data-ds2007-native-right') === 'open'",
-      );
-      if (!wasOpen) {
-        if (!await setNativeRightPanel(session, true)) {
-          throw new Error("Native right-panel toggle is unavailable");
-        }
-        panelChanged = true;
-        await new Promise((resolve) => setTimeout(resolve, 450));
-      }
-    }
-    const baseViewport = await session.evaluate("({ width: innerWidth, height: innerHeight })");
-    for (const viewport of CODEX_2007_ACCEPTANCE_PLAN.viewports) {
-      const scale = viewport.scalePercent / 100;
-      const width = Math.max(640, Math.floor(baseViewport.width / scale));
-      const height = viewport.height
-        ? Math.min(viewport.height, baseViewport.height)
-        : Math.max(420, Math.floor(baseViewport.height / scale));
-      await session.send("Emulation.setDeviceMetricsOverride", {
-        width,
-        height,
-        deviceScaleFactor: scale,
-        mobile: false,
-        screenWidth: baseViewport.width,
-        screenHeight: baseViewport.height,
-      });
-      await new Promise((resolve) => setTimeout(resolve, 350));
-      const result = expectedMode === "native"
-        ? await verifyNativeSkinView(session)
-        : await waitForVerifiedSession(session, options.timeoutMs);
-      route ??= result.routeKind;
-      const screenshot = `${options.scenario}-${viewport.id}.png`;
-      await capture(session, path.join(options.matrixDir, screenshot), true);
-      cases.push({
-        id: viewport.id,
-        scalePercent: viewport.scalePercent,
-        viewport: { width, height },
-        screenshot,
-        result,
-      });
-    }
-  } finally {
-    await session.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
-    await setAcceptanceRedaction(session, false).catch(() => {});
-    if (panelChanged) await setNativeRightPanel(session, false).catch(() => {});
-    if (expectedMode === "native") await setAcceptanceSkinView(session, "deep").catch(() => {});
-    session.close();
-  }
-
-  const evidence = {
-    schemaVersion: CODEX_2007_ACCEPTANCE_PLAN.schemaVersion,
-    scenario: options.scenario,
-    mode: expectedMode,
-    route,
-    sanitized: true,
-    cases,
-  };
-  const evidencePath = path.join(options.matrixDir, `${options.scenario}.json`);
-  await writeJsonEvidence(evidencePath, evidence);
-  const pass = route === expectedRoute && cases.length === CODEX_2007_ACCEPTANCE_PLAN.viewports.length &&
-    cases.every((item) => item.result?.pass === true &&
-      item.result?.documentOverflow?.x === false && item.result?.documentOverflow?.y === false);
-  console.log(JSON.stringify({ pass, evidence: evidencePath, ...evidence }, null, 2));
-  if (!pass) process.exitCode = 2;
-}
-
-async function runLifecycleSmoke(options) {
-  const connected = await connectCodexTargets(options.port, options.timeoutMs);
-  const [{ session }, ...unused] = connected;
-  unused.forEach((item) => item.session.close());
-  const loaded = await loadPayload(options.themeDir);
-  const phases = [];
-  const details = {};
-
-  try {
-    await session.evaluate(`(() => {
-      const selectors = {
-        sidebar: 'aside.app-shell-left-panel',
-        shell: 'main.main-surface',
-        composer: '.composer-surface-chrome',
-        header: 'main.main-surface > header.app-header-tint',
-      };
-      window.__CODEX_2007_ACCEPTANCE_NATIVE__ = Object.fromEntries(
-        Object.entries(selectors).map(([key, selector]) => {
-          const node = document.querySelector(selector);
-          return [key, { node, parent: node?.parentNode ?? null }];
-        }),
-      );
-    })()`);
-
-    await removeFromSession(session);
-    details.removed = await verifyRemovedSession(session);
-    if (details.removed) phases.push("removed");
-
-    await applyToSession(session, loaded.payload);
-    details.applied = await waitForVerifiedSession(session, options.timeoutMs);
-    if (details.applied?.pass) phases.push("applied");
-
-    await applyToSession(session, loaded.payload);
-    details.reapplied = await waitForVerifiedSession(session, options.timeoutMs);
-    if (details.reapplied?.pass && details.reapplied.styleCount === 1 &&
-      details.reapplied.chromeCount === 1 && details.reapplied.themeRegionCount === 5) {
-      phases.push("reapplied");
-    }
-
-    await removeFromSession(session);
-    details.removedAgain = await verifyRemovedSession(session);
-    if (details.removedAgain) phases.push("removed-again");
-
-    await applyToSession(session, loaded.payload);
-    details.appliedFinal = await waitForVerifiedSession(session, options.timeoutMs);
-    if (details.appliedFinal?.pass && details.appliedFinal.styleCount === 1 &&
-      details.appliedFinal.chromeCount === 1 && details.appliedFinal.themeRegionCount === 5) {
-      phases.push("applied-final");
-    }
-
-    details.nativeIdentity = await session.evaluate(`(() => {
-      const stored = window.__CODEX_2007_ACCEPTANCE_NATIVE__ || {};
-      const values = Object.values(stored);
-      const pass = values.every(({ node, parent }) => !node || (
-        node.isConnected && node.parentNode === parent
-      ));
-      delete window.__CODEX_2007_ACCEPTANCE_NATIVE__;
-      return { pass, checked: values.filter(({ node }) => Boolean(node)).length };
-    })()`);
-  } finally {
-    await session.evaluate("delete window.__CODEX_2007_ACCEPTANCE_NATIVE__").catch(() => {});
-    session.close();
-  }
-
-  const expectedPhases = ["removed", "applied", "reapplied", "removed-again", "applied-final"];
-  const nativeIdentityPass = details.nativeIdentity?.pass === true && details.nativeIdentity.checked > 0;
-  const pass = nativeIdentityPass && JSON.stringify(phases) === JSON.stringify(expectedPhases);
-  const evidence = {
-    schemaVersion: CODEX_2007_ACCEPTANCE_PLAN.schemaVersion,
-    pass,
-    nativeIdentityPass,
-    phases,
-    details,
-  };
-  if (options.lifecycleOutput) await writeJsonEvidence(options.lifecycleOutput, evidence);
-  console.log(JSON.stringify(evidence, null, 2));
-  if (!pass) process.exitCode = 2;
-}
-
-async function runOneShot(options) {
-  const connected = await connectCodexTargets(options.port, options.timeoutMs);
-  const loaded = (options.mode === "once" || options.reload) ? await loadPayload(options.themeDir) : null;
-  const payload = loaded?.payload ?? null;
-  const results = [];
-  let screenshotCaptured = false;
-
-  for (const { target, session, probe } of connected) {
-    try {
-      if (options.mode === "remove") await removeFromSession(session);
-      else if (options.mode === "once") await applyToSession(session, payload);
-
-      if (options.reload) {
-        await session.send("Page.reload", { ignoreCache: true });
-        await new Promise((resolve) => setTimeout(resolve, 1600));
-        if (options.mode !== "remove") await applyToSession(session, payload);
-      }
-
-      const result = options.mode === "remove"
-        ? await verifyRemovedSession(session)
-        : await waitForVerifiedSession(session, options.timeoutMs);
-      results.push({ targetId: target.id, title: target.title, url: target.url, probe, result });
-
-      if (options.screenshot && !screenshotCaptured) {
-        await capture(session, options.screenshot);
-        screenshotCaptured = true;
-      }
-    } finally {
-      session.close();
-    }
-  }
-
-  console.log(JSON.stringify({ mode: options.mode, version: SKIN_VERSION, port: options.port, targets: results }, null, 2));
-  const failed = results.length === 0 || results.some((item) => options.mode === "remove" ? item.result !== true : !item.result?.pass);
-  if (failed) process.exitCode = 2;
-}
-
-export function earlyPayloadFor(payload, revision) {
-  return `(() => {
-    const generationKey = "__CODEX_DREAM_SKIN_EARLY_GENERATION__";
-    const appliedKey = "__CODEX_DREAM_SKIN_EARLY_APPLIED__";
-    const generation = ${JSON.stringify(revision)};
-    window[generationKey] = generation;
-    let observer = null;
-    let timeout = null;
-    const stop = () => {
-      observer?.disconnect();
-      observer = null;
-      if (timeout) clearTimeout(timeout);
-      timeout = null;
-    };
-    const install = () => {
-      if (window[generationKey] !== generation) { stop(); return true; }
-      if (!document.documentElement) return false;
-      const shell = document.querySelector('main.main-surface');
-      const sidebar = document.querySelector('aside.app-shell-left-panel');
-      if (!shell || !sidebar) return false;
-      stop();
-      ${payload};
-      window[appliedKey] = generation;
-      return true;
-    };
-    if (install()) return;
-    if (typeof MutationObserver === "function" && document.documentElement) {
-      observer = new MutationObserver(install);
-      observer.observe(document.documentElement, { childList: true, subtree: true });
-    }
-    timeout = setTimeout(stop, 10000);
-  })()`;
-}
-
 function watchPayloadSources(themeDir, onDirty) {
-  const assetsRoot = path.join(root, "assets");
-  const themeRoot = themeDir ?? assetsRoot;
+  const themeRoot = themeDir ?? path.join(root, "assets");
   const watchers = [];
-  const add = (directory, kind) => {
+  const add = (directory) => {
     let watcher;
     try {
       watcher = watchFs(directory, { persistent: false }, (_event, filename) => {
         const name = filename ? String(filename) : "";
-        const staticChanged = directory === assetsRoot &&
-          (!name || name === "dream-skin.css" || name === "renderer-inject.js" || name === "qq2007-icons.png");
-        if (kind === "static" && !staticChanged) return;
-        onDirty({ staticChanged });
+        if (name && !["theme.json", "background.png", "background.jpg", "background.jpeg"].includes(name)) return;
+        onDirty();
       });
-      watcher.on("error", (error) => {
-        console.error(`[dream-skin] file watch unavailable for ${directory}: ${error.message}`);
+      watcher.on("error", () => {
+        console.error("[dream-skin] theme_watch_failed");
       });
       watchers.push(watcher);
-    } catch (error) {
-      console.error(`[dream-skin] file watch unavailable for ${directory}: ${error.message}`);
+    } catch {
+      console.error("[dream-skin] theme_watch_failed");
     }
   };
-  add(themeRoot, "theme");
-  if (themeRoot !== assetsRoot) add(assetsRoot, "static");
+  add(themeRoot);
   return () => watchers.forEach((watcher) => watcher.close());
 }
 
-async function runWatch(options) {
-  let current = await loadPayload(options.themeDir);
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject, settled: false };
+}
+
+function safeStatusFor(current, verification, targetCount) {
+  return {
+    themeId: current.theme.id,
+    themeRevision: current.revision,
+    verification,
+    targetCount,
+  };
+}
+
+/**
+ * Run the skin against an already-established Chromium CDP pipe.
+ *
+ * The caller owns the browser process and the pipe lifetime. This runtime does
+ * not open a socket, enumerate HTTP endpoints, or persist renderer metadata.
+ */
+export function createManagedSkinRuntime({
+  connection,
+  themeDir = null,
+  timeoutMs = 30_000,
+  signal,
+  onStatus = () => {},
+} = {}) {
+  if (!connection || typeof connection.getPageTargets !== "function"
+      || typeof connection.attach !== "function") {
+    throw new TypeError("A managed CDP pipe connection is required");
+  }
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 250 || timeoutMs > 120_000) {
+    throw new TypeError("timeoutMs must be between 250 and 120000 milliseconds");
+  }
+  if (typeof onStatus !== "function") throw new TypeError("onStatus must be a function");
+
+  const readyDeferred = deferred();
   const sessions = new Map();
-  const rejected = new Set();
   let stopping = false;
+  let removeOnStop = false;
   let reloadTimer = null;
   let reloadChain = Promise.resolve();
-  let discoveryDelayMs = 100;
-  let lastListErrorAt = 0;
-  const stop = () => { stopping = true; };
-  process.on("SIGINT", stop);
-  process.on("SIGTERM", stop);
+  let wakeLoop = () => {};
+  let current;
+  let lastPublishedKey = "";
 
-  const registerEarly = async (session, payload, revision) => {
-    const result = await session.send("Page.addScriptToEvaluateOnNewDocument", {
-      source: earlyPayloadFor(payload, revision),
-    });
-    return result.identifier ?? null;
+  const stopSignal = () => {
+    stopping = true;
+    wakeLoop();
+  };
+  signal?.addEventListener("abort", stopSignal, { once: true });
+  connection.once?.("close", stopSignal);
+
+  const sleep = (milliseconds) => new Promise((resolve) => {
+    if (stopping) { resolve(); return; }
+    const timer = setTimeout(resolve, milliseconds);
+    wakeLoop = () => {
+      clearTimeout(timer);
+      wakeLoop = () => {};
+      resolve();
+    };
+  });
+
+  const publishStatus = (verification) => {
+    const status = safeStatusFor(current, verification, sessions.size);
+    const key = `${status.themeRevision}:${status.verification?.pass === true}:${status.targetCount}`;
+    if (key === lastPublishedKey) return;
+    lastPublishedKey = key;
+    onStatus(status);
+    if (!readyDeferred.settled && verification?.pass === true) {
+      readyDeferred.settled = true;
+      readyDeferred.resolve(status);
+    }
   };
 
-  const removeEarly = async (record) => {
-    if (!record.earlyScriptId || record.session.closed) return;
-    const identifier = record.earlyScriptId;
-    record.earlyScriptId = null;
-    await record.session.send("Page.removeScriptToEvaluateOnNewDocument", { identifier }).catch(() => {});
+  const failedVerification = () => ({ schemaVersion: 1, privacySafe: true, pass: false });
+
+  const publishAggregate = (forcedFailure = false) => {
+    const records = [...sessions.values()].filter((record) => !record.session.closed);
+    const pass = !forcedFailure && records.length > 0
+      && records.every((record) => record.verification?.pass === true);
+    publishStatus(pass ? records[0].verification : failedVerification());
   };
 
   const refreshPayload = async () => {
-    const next = await loadPayload(options.themeDir);
+    let next;
+    try {
+      next = await loadPayload(themeDir);
+    } catch {
+      publishStatus(failedVerification());
+      return;
+    }
     if (next.revision === current.revision) return;
     current = next;
-    for (const record of sessions.values()) {
+    let failed = false;
+    for (const [id, record] of sessions) {
       const { session } = record;
-      if (session.closed) continue;
+      if (session.closed) { sessions.delete(id); failed = true; continue; }
       try {
-        const nextIdentifier = await registerEarly(session, current.payload, current.revision);
-        if (record.earlyScriptId) {
-          await session.send("Page.removeScriptToEvaluateOnNewDocument", {
-            identifier: record.earlyScriptId,
-          }).catch(() => {});
+        const probe = await probeSession(session);
+        if (!probe?.codex) {
+          sessions.delete(id);
+          await session.close().catch(() => {});
+          failed = true;
+          continue;
         }
-        record.earlyScriptId = nextIdentifier;
-        record.needsLoadFallback = !nextIdentifier;
         await applyToSession(session, current.payload);
-      } catch (error) {
-        record.needsLoadFallback = true;
-        console.error(`[dream-skin] theme refresh failed: ${error.message}`);
+        record.verification = await waitForVerifiedSession(session, timeoutMs);
+        if (!record.verification?.pass) throw new Error("verification_failed");
+      } catch {
+        sessions.delete(id);
+        await removeFromSession(session).catch(() => {});
+        await session.close().catch(() => {});
+        failed = true;
       }
     }
-    console.log(`[dream-skin] refreshed theme ${current.theme.id} (${current.timings.buildMs}ms)`);
+    publishAggregate(failed);
   };
 
-  const queuePayloadRefresh = ({ staticChanged = false } = {}) => {
-    if (staticChanged) invalidateStaticPayloadAssets();
+  const queuePayloadRefresh = () => {
     if (reloadTimer) clearTimeout(reloadTimer);
     reloadTimer = setTimeout(() => {
       reloadTimer = null;
-      reloadChain = reloadChain.then(refreshPayload).catch((error) => {
-        console.error(`[dream-skin] theme reload failed: ${error.message}`);
+      reloadChain = reloadChain.then(refreshPayload).catch(() => {
+        console.error("[dream-skin] theme_reload_failed");
       });
     }, 45);
   };
-  const closePayloadWatchers = watchPayloadSources(options.themeDir, queuePayloadRefresh);
 
-  try {
-    while (!stopping) {
-      let targets = [];
-      try {
-        targets = await listAppTargets(options.port);
-        discoveryDelayMs = 100;
-      } catch (error) {
-        if (Date.now() - lastListErrorAt >= 2000) {
-          console.error(`[dream-skin] ${new Date().toISOString()} ${error.message}`);
-          lastListErrorAt = Date.now();
-        }
-        await new Promise((resolve) => setTimeout(resolve, discoveryDelayMs));
-        discoveryDelayMs = Math.min(500, Math.round(discoveryDelayMs * 1.6));
-        continue;
-      }
-
-      const activeIds = new Set(targets.map((target) => target.id));
-      for (const [id, record] of sessions) {
-        if (!activeIds.has(id) || record.session.closed) {
-          record.session.close();
-          sessions.delete(id);
-        }
-      }
-
-      for (const target of targets) {
-        if (sessions.has(target.id)) continue;
-        let session;
-        let record;
+  const run = async () => {
+    current = await loadPayload(themeDir);
+    const closePayloadWatchers = watchPayloadSources(themeDir, queuePayloadRefresh);
+    let discoveryDelayMs = 100;
+    try {
+      while (!stopping) {
+        let targets;
         try {
-          session = await connectTarget(target, options.port);
-          record = { session, earlyScriptId: null, needsLoadFallback: false };
-          try {
-            record.earlyScriptId = await registerEarly(session, current.payload, current.revision);
-            await session.evaluate(earlyPayloadFor(current.payload, current.revision));
-          } catch (error) {
-            record.needsLoadFallback = true;
-            console.error(`[dream-skin] early injection unavailable: ${error.message}`);
-          }
-          const probe = await waitForCodexProbe(session);
-          if (!probe?.codex) {
-            await removeEarly(record);
-            session.close();
-            if (!rejected.has(target.id)) {
-              console.error(`[dream-skin] rejected non-Codex app target ${target.id}`);
-              rejected.add(target.id);
-            }
-            continue;
-          }
-          rejected.delete(target.id);
-          session.on("Page.loadEventFired", () => {
-            if (!record.needsLoadFallback) return;
-            setTimeout(() => applyToSession(session, current.payload).catch((error) => {
-              console.error(`[dream-skin] fallback reinject failed: ${error.message}`);
-            }), 0);
-          });
-          const earlyApplied = await session.evaluate(
-            `window.__CODEX_DREAM_SKIN_EARLY_APPLIED__ === ${JSON.stringify(current.revision)}`,
-          );
-          if (!earlyApplied) {
-            await session.evaluate(
-              `window.__CODEX_DREAM_SKIN_EARLY_GENERATION__ = ${JSON.stringify(`fallback:${current.revision}`)}`,
-            );
-            await applyToSession(session, current.payload);
-          }
-          sessions.set(target.id, record);
-          console.log(`[dream-skin] injected verified Codex target ${target.id} (${target.title || target.url})`);
+          targets = await connection.getPageTargets();
+          discoveryDelayMs = 100;
         } catch (error) {
-          if (record) await removeEarly(record);
-          session?.close();
-          console.error(`[dream-skin] inject failed for ${target.id}: ${error.message}`);
+          if (connection.closed) throw error;
+          await sleep(discoveryDelayMs);
+          discoveryDelayMs = Math.min(500, Math.round(discoveryDelayMs * 1.6));
+          continue;
         }
+
+        const activeIds = new Set(targets.map((target) => target.id));
+        for (const [id, record] of sessions) {
+          if (!activeIds.has(id) || record.session.closed) {
+            await record.session.close().catch(() => {});
+            sessions.delete(id);
+          }
+        }
+
+        if (sessions.size === 0 && readyDeferred.settled) publishStatus(failedVerification());
+
+        let cycleFailed = false;
+        for (const target of targets) {
+          if (stopping || sessions.has(target.id)) continue;
+          let session;
+          let record;
+          try {
+            session = await connection.attach(target);
+            await session.send("Runtime.enable");
+            await session.send("Page.enable");
+            record = { session, verification: null };
+            // Hard security boundary: no payload or persistent page script is
+            // evaluated until the renderer proves the expected Codex shell.
+            const probe = await waitForCodexProbe(session, Math.min(timeoutMs, 1_800));
+            if (!probe?.codex) {
+              await session.close();
+              continue;
+            }
+            session.on("Page.loadEventFired", () => {
+              if (stopping) return;
+              setTimeout(async () => {
+                try {
+                  const nextProbe = await waitForCodexProbe(session, Math.min(timeoutMs, 1_800));
+                  if (!nextProbe?.codex) throw new Error("renderer_not_codex");
+                  await applyToSession(session, current.payload);
+                  record.verification = await waitForVerifiedSession(session, timeoutMs);
+                  if (!record.verification?.pass) throw new Error("verification_failed");
+                  publishAggregate();
+                } catch {
+                  sessions.delete(target.id);
+                  await removeFromSession(session).catch(() => {});
+                  await session.close().catch(() => {});
+                  publishAggregate(true);
+                }
+              }, 0);
+            });
+            await applyToSession(session, current.payload);
+            record.verification = await waitForVerifiedSession(session, timeoutMs);
+            if (!record.verification?.pass) {
+              await removeFromSession(session).catch(() => {});
+              await session.close();
+              cycleFailed = true;
+              continue;
+            }
+            sessions.set(target.id, record);
+          } catch {
+            await session?.close().catch(() => {});
+            cycleFailed = true;
+          }
+        }
+        if (sessions.size > 0 || cycleFailed) publishAggregate(cycleFailed);
+        await sleep(sessions.size ? 800 : (targets.length ? 250 : 100));
       }
-      const pollDelay = sessions.size ? 800 : (targets.length ? 250 : 100);
-      await new Promise((resolve) => setTimeout(resolve, pollDelay));
+    } finally {
+      if (reloadTimer) clearTimeout(reloadTimer);
+      closePayloadWatchers();
+      await reloadChain.catch(() => {});
+      for (const record of sessions.values()) {
+        if (removeOnStop && !record.session.closed) {
+          await removeFromSession(record.session).catch(() => {});
+        }
+        await record.session.close().catch(() => {});
+      }
+      sessions.clear();
+      signal?.removeEventListener("abort", stopSignal);
+      connection.off?.("close", stopSignal);
+      if (!readyDeferred.settled) {
+        readyDeferred.settled = true;
+        readyDeferred.reject(new Error("Managed skin runtime stopped before verification"));
+      }
     }
-  } finally {
-    if (reloadTimer) clearTimeout(reloadTimer);
-    closePayloadWatchers();
-    await reloadChain.catch(() => {});
-    await Promise.all([...sessions.values()].map((record) => removeEarly(record)));
-    for (const record of sessions.values()) record.session.close();
-  }
+  };
+
+  const done = run();
+  done.catch((error) => {
+    if (!readyDeferred.settled) {
+      readyDeferred.settled = true;
+      readyDeferred.reject(error);
+    }
+  });
+
+  return {
+    ready: readyDeferred.promise,
+    done,
+    async stop({ remove = true } = {}) {
+      removeOnStop ||= remove;
+      stopSignal();
+      await done;
+    },
+  };
 }
 
 if (path.resolve(process.argv[1] || "") === path.resolve(scriptPath)) {
@@ -1908,21 +1517,17 @@ if (path.resolve(process.argv[1] || "") === path.resolve(scriptPath)) {
       console.log(JSON.stringify({
         pass: true,
         version: SKIN_VERSION,
-        themeId: loaded.theme.id,
-        themeName: loaded.theme.name,
-        decorationKeys: Object.keys(loaded.theme.decorationData || {}).sort(),
         imageBytes: loaded.imageBytes,
         iconSpriteBytes: loaded.iconSpriteBytes,
         payloadBytes: Buffer.byteLength(loaded.payload),
         artMetadata: loaded.theme.artMetadata ?? null,
         timings: loaded.timings,
       }, null, 2));
-    } else if (options.mode === "watch") await runWatch(options);
-    else if (options.mode === "matrix") await runAcceptanceMatrix(options);
-    else if (options.mode === "lifecycle") await runLifecycleSmoke(options);
-    else await runOneShot(options);
-  } catch (error) {
-    console.error(`[dream-skin] ${error.stack || error.message}`);
+    } else {
+      throw new Error("Only --check-payload is available from the command line; live access is controller-managed.");
+    }
+  } catch {
+    console.error("[dream-skin] payload_check_failed");
     process.exitCode = 1;
   }
 }

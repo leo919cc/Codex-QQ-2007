@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
-import { earlyPayloadFor, VERIFY_REMOVED_EXPRESSION } from "../scripts/injector.mjs";
+import { VERIFY_REMOVED_EXPRESSION } from "../scripts/injector.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const injectorPath = path.resolve(here, "../scripts/injector.mjs");
@@ -11,73 +11,13 @@ const source = await fs.readFile(injectorPath, "utf8");
 assert.match(source, /cssTemplate\.replaceAll\(\s*"__DREAM_SKIN_ICON_SPRITE__"/,
   "Every CSS sprite reference, including the native-view recovery button, must be embedded.");
 
-function createFixture() {
-  const observers = [];
-  const timers = new Map();
-  let nextTimer = 1;
-  const markers = { shell: false, sidebar: false };
-  const context = {
-    window: { installs: [] },
-    document: {
-      documentElement: {},
-      querySelector(selector) {
-        if (selector === "main.main-surface") return markers.shell ? {} : null;
-        if (selector === "aside.app-shell-left-panel") return markers.sidebar ? {} : null;
-        return null;
-      },
-    },
-    MutationObserver: class {
-      constructor(callback) {
-        this.callback = callback;
-        this.connected = true;
-        observers.push(this);
-      }
-      observe() {}
-      disconnect() { this.connected = false; }
-    },
-    setTimeout(callback) {
-      const id = nextTimer++;
-      timers.set(id, callback);
-      return id;
-    },
-    clearTimeout(id) { timers.delete(id); },
-  };
-  return { context, markers, observers };
-}
-
-const guarded = createFixture();
-vm.runInNewContext(earlyPayloadFor('window.installs.push("guarded")', "guarded"), guarded.context);
-assert.deepEqual(guarded.context.window.installs, [], "Auxiliary app targets must remain untouched.");
-guarded.markers.shell = true;
-guarded.observers[0].callback([]);
-assert.deepEqual(guarded.context.window.installs, [], "A main surface without the Codex sidebar is not sufficient.");
-
-const generations = createFixture();
-vm.runInNewContext(earlyPayloadFor('window.installs.push("old")', "old"), generations.context);
-vm.runInNewContext(earlyPayloadFor('window.installs.push("new")', "new"), generations.context);
-generations.markers.shell = true;
-generations.markers.sidebar = true;
-for (const observer of generations.observers) observer.callback([]);
-assert.deepEqual(
-  generations.context.window.installs,
-  ["new"],
-  "A stale early script must yield to the newest watcher generation.",
-);
-assert.equal(generations.context.window.__CODEX_DREAM_SKIN_EARLY_APPLIED__, "new");
-
-const discoveryStart = source.indexOf("record.earlyScriptId = await registerEarly");
-const probeStart = source.indexOf("const probe = await waitForCodexProbe", discoveryStart);
-assert.ok(discoveryStart >= 0 && probeStart > discoveryStart, "Early registration must happen before full shell probing.");
-assert.match(
-  source,
-  /finally\s*\{[\s\S]*Promise\.all\(\[\.\.\.sessions\.values\(\)\][\s\S]*removeEarly\(record\)/,
-  "Watcher shutdown must unregister persistent Page scripts before closing CDP sessions.",
-);
-assert.match(
-  source,
-  /const earlyApplied = await session\.evaluate\([\s\S]*if \(!earlyApplied\) \{[\s\S]*applyToSession/,
-  "The watcher must not run the full payload twice after a successful early install.",
-);
+const managedStart = source.indexOf("export function createManagedSkinRuntime");
+const probeStart = source.indexOf("const probe = await waitForCodexProbe(session,", managedStart);
+const applyStart = source.indexOf("await applyToSession(session, current.payload)", probeStart);
+assert.ok(managedStart >= 0 && probeStart > managedStart && applyStart > probeStart,
+  "Managed injection must prove both Codex shell markers before evaluating a theme payload.");
+assert.doesNotMatch(source, /Page\.addScriptToEvaluateOnNewDocument|earlyPayloadFor|registerEarly/,
+  "Persistent pre-navigation injection must not be available.");
 assert.match(source, /friendScroll:[\s\S]*overflowY:/,
   "Live verification must inspect the friend panel's independent scroll region.");
 assert.match(source, /const bitmapIconCount = bitmapIconStyles\.length;/,
@@ -94,8 +34,8 @@ assert.match(source, /sidebarResizeHandle:[\s\S]{0,240}pointerEvents:/,
   "Live verification must report whether the QQ2007 sidebar resize handle can receive pointer input.");
 assert.match(source, /const sidebarPass = [\s\S]{0,260}result\.sidebarResizeHandle\.pointerEvents === 'auto'[\s\S]{0,1400}result\.sidebarPass = sidebarPass/,
   "Live verification must require an interactive native sidebar resize handle.");
-assert.match(source, /name === "dream-skin\.css" \|\| name === "renderer-inject\.js" \|\| name === "qq2007-icons\.png"/,
-  "The live watcher must invalidate its static payload cache when the bitmap sprite changes.");
+assert.match(source, /\["theme\.json", "background\.png", "background\.jpg", "background\.jpeg"\]/,
+  "The live watcher must observe only user theme files, never installed executable assets.");
 assert.match(source, /friendSearch:[\s\S]*friendPet:[\s\S]*friendQqShow:/,
   "Live verification must inspect the fixed search row and clipped media regions.");
 assert.match(source, /result\.friendPass = friendPass;/,
@@ -158,4 +98,4 @@ for (const residue of [
     `Restore verification must reject residue: ${JSON.stringify(residue)}`);
 }
 
-console.log("PASS: early injection is shell-guarded, generation-safe, and strict restore verification rejects residue.");
+console.log("PASS: managed injection is probe-first and strict restore verification rejects residue.");

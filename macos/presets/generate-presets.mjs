@@ -3,6 +3,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { sanitizeJpeg } from "../scripts/sanitize-user-image.mjs";
 
 // Deterministic, dependency-free preset generator.
 // Produces abstract gradient/aurora backgrounds (no photos, no likeness, no
@@ -145,12 +146,6 @@ function render(spec) {
 
 // ---- preset specs -----------------------------------------------------------
 
-const PROMO = {
-  promoTitle: "感谢 Passion8 赞助",
-  promoSub: "passion8.cc",
-  promoUrl: "https://passion8.cc/register?aff=TuPe",
-};
-
 const PRESETS = [
   {
     slug: "midnight-aurora",
@@ -268,7 +263,6 @@ function themeFor(spec) {
     quote: spec.quote,
     image: "background.jpg",
     colors: spec.colors,
-    ...PROMO,
   };
 }
 
@@ -284,6 +278,7 @@ for (const spec of PRESETS) {
     ["-s", "format", "jpeg", "-s", "formatOptions", "86", pngPath, "--out", jpgPath],
     { stdio: "ignore" },
   );
+  await fs.writeFile(jpgPath, sanitizeJpeg(await fs.readFile(jpgPath)), { mode: 0o644 });
   await fs.rm(pngPath, { force: true });
   await fs.writeFile(
     path.join(dir, "theme.json"),

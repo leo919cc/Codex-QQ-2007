@@ -1,9 +1,9 @@
 #!/bin/bash
 
-# Dynamically load one pure image as the active theme.
-# Hot-applies when CDP is already open (fast).
+# Dynamically load one sanitized image as the active theme.
 
 set -euo pipefail
+umask 077
 . "$(cd "$(dirname "$0")" && pwd -P)/common-macos.sh"
 
 IMAGE=""
@@ -36,9 +36,18 @@ case "$SAFE_AREA" in auto|left|right|center|none) ;; *) fail "Invalid safe area:
 case "$TASK_MODE" in auto|ambient|banner|off) ;; *) fail "Invalid task mode: $TASK_MODE" ;; esac
 
 ensure_state_root
+acquire_operation_lock
+trap 'release_operation_lock' EXIT
+ensure_node_runtime
+if [ "$APPLY_NOW" != "true" ] && recorded_controller_is_running; then
+  fail "--no-apply cannot replace the live theme while the managed controller is running; pause it first."
+fi
 IMAGES_DIR="$STATE_ROOT/images"
 THEMES_ROOT="$STATE_ROOT/themes"
+[ ! -L "$IMAGES_DIR" ] && [ ! -L "$THEMES_ROOT" ] && [ ! -L "$THEME_DIR" ] \
+  || fail "Theme storage paths must not be symlinks."
 /bin/mkdir -p "$IMAGES_DIR" "$THEMES_ROOT" "$THEME_DIR"
+/bin/chmod 700 "$IMAGES_DIR" "$THEMES_ROOT" "$THEME_DIR"
 
 if [ -n "$FROM_LIBRARY" ]; then
   [ "$(/usr/bin/basename "$FROM_LIBRARY")" = "$FROM_LIBRARY" ] \
@@ -66,8 +75,6 @@ if [ -z "$THEME_NAME" ]; then
 fi
 [ -n "$THEME_NAME" ] || THEME_NAME="我的主题"
 
-theme_id="img-$(/bin/date '+%Y%m%d%H%M%S')-$$"
-
 progress() {
   printf '%s\n' "$*" >&2
   notify_user "$*"
@@ -75,27 +82,15 @@ progress() {
 
 progress "Loading image..."
 
-# Fast Node for write-theme (avoid full codesign when possible)
-ensure_node_runtime
-
 image_name="background.jpg"
 temporary="$THEME_DIR/.background.$$.tmp.jpg"
 prepared="$THEME_DIR/$image_name"
 cleanup_temporary() { /bin/rm -f "$temporary"; }
-trap cleanup_temporary EXIT
+trap 'cleanup_temporary; release_operation_lock' EXIT
 
-# Prefer copying already-JPEG; sips only when needed (large PNG conversion is the slow part)
-ext="$(printf '%s' "$IMAGE" | /usr/bin/tr '[:upper:]' '[:lower:]')"
-case "$ext" in
-  *.jpg|*.jpeg)
-    /bin/cp -f "$IMAGE" "$temporary"
-    ;;
-  *)
-    /usr/bin/sips -s format jpeg -s formatOptions 82 -Z 2400 "$IMAGE" --out "$temporary" >/dev/null \
-      || fail "Could not convert image. Use PNG/JPEG/HEIC/TIFF/WebP."
-    [ -s "$temporary" ] || fail "Converted image is empty."
-    ;;
-esac
+"$NODE" "$SCRIPT_DIR/sanitize-user-image.mjs" \
+  --input "$IMAGE" --output "$temporary" --format jpeg --quality 82 --max-dimension 2400 >/dev/null \
+  || fail "Could not safely prepare image. Use PNG/JPEG/HEIC/TIFF/WebP."
 [ -s "$temporary" ] || fail "Prepared image is empty."
 PREPARED_BYTES="$(/usr/bin/stat -f '%z' "$temporary")"
 [ "$PREPARED_BYTES" -le 16777216 ] || fail "Prepared image larger than 16 MB."
@@ -116,43 +111,38 @@ theme_args=(
 [ -n "$FOCUS_X" ] && theme_args+=(--focus-x "$FOCUS_X")
 [ -n "$FOCUS_Y" ] && theme_args+=(--focus-y "$FOCUS_Y")
 "$NODE" "$SCRIPT_DIR/write-theme.mjs" "${theme_args[@]}" >/dev/null
+/bin/chmod 600 "$THEME_DIR/$image_name" "$THEME_DIR/theme.json"
+ACTIVE_THEME_ID="$("$NODE" -e 'const t=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(t.id)' "$THEME_DIR/theme.json")"
 /usr/bin/find "$THEME_DIR" -maxdepth 1 -type f -name 'background.*' ! -name "$image_name" -delete
 trap - EXIT
+trap 'release_operation_lock' EXIT
 
-lib_dir="$THEMES_ROOT/$theme_id"
-/bin/mkdir -p "$lib_dir"
+lib_dir="$(/usr/bin/mktemp -d "$THEMES_ROOT/img-$(/bin/date '+%Y%m%d%H%M%S').XXXXXX")"
+[ ! -L "$lib_dir" ] || fail "The new theme library directory must not be a symlink."
+theme_id="$(/usr/bin/basename "$lib_dir")"
+/bin/chmod 700 "$lib_dir"
 /bin/cp -f "$THEME_DIR/$image_name" "$THEME_DIR/theme.json" "$lib_dir/"
 /bin/chmod 600 "$lib_dir/"* 2>/dev/null || true
-
-dest_lib_img="$IMAGES_DIR/$(/usr/bin/basename "$IMAGE")"
-src_dir="$(cd "$(dirname "$IMAGE")" && pwd -P)"
-img_dir="$(cd "$IMAGES_DIR" && pwd -P)"
-if [ "$src_dir/$(/usr/bin/basename "$IMAGE")" != "$img_dir/$(/usr/bin/basename "$IMAGE")" ]; then
-  /bin/cp -f "$IMAGE" "$dest_lib_img" 2>/dev/null || true
-fi
 
 if [ "$APPLY_NOW" != "true" ]; then
   progress "Ready: ${THEME_NAME} (not applied)"
   exit 0
 fi
 
-PORT=9341
-if [ -f "$STATE_PATH" ]; then
-  saved="$(state_field port 2>/dev/null || true)"
-  [ -n "${saved:-}" ] && PORT="$saved"
+if pipe_session_is_active; then
+  if wait_for_active_theme "$ACTIVE_THEME_ID" 20; then
+    progress "Done: ${THEME_NAME}"
+    exit 0
+  fi
+  alert_user "Image saved but private-pipe verification failed."
+  exit 1
 fi
 
-progress "Hot reapply..."
-if hot_reapply_theme "$PORT" 8000; then
+progress "Starting private skin session..."
+if "$SCRIPT_DIR/start-dream-skin-macos.sh" --restart-existing; then
   progress "Done: ${THEME_NAME}"
   exit 0
 fi
 
-progress "CDP not ready, full start..."
-if "$SCRIPT_DIR/start-dream-skin-macos.sh" --port "$PORT" --restart-existing; then
-  progress "Done: ${THEME_NAME}"
-  exit 0
-fi
-
-alert_user "Image saved but inject failed. Click Apply Skin."
+alert_user "Image saved but private-pipe verification failed. Click Apply Skin."
 exit 1

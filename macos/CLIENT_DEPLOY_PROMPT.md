@@ -13,7 +13,7 @@
 - 原生侧栏、建议卡、项目选择器、任务内容、菜单和输入框必须保留真实 DOM 与交互；
 - 不得用整张界面截图覆盖原生 UI；
 - 不得修改官方 `.app`、`app.asar`、代码签名或系统安全设置；
-- 不得把客户密钥、会话内容或本机绝对路径以外的隐私数据上传公网；不要安装来源不明的依赖。部署本身使用客户已有的本机 ZIP 即可，无需为部署新建公开仓库。
+- 不得上传客户密钥、会话内容、账号信息、本机路径或任何其他隐私数据；不要安装来源不明的依赖。部署本身使用客户已有的本机 ZIP 即可，无需为部署新建公开仓库。
 
 请按以下顺序执行：
 
@@ -25,10 +25,9 @@
    - `给 Codex 的部署提示词.md`
    完整引擎位于隐藏目录 `.codex-dream-skin-studio`。这是正常结构，不要删除、改名或只复制其中的 CSS/图片。Finder 默认看不到隐藏目录时，直接从终端使用其绝对路径。
 
-3. 将隐藏引擎记为 `<ENGINE>`，先完整阅读：
+3. 将隐藏引擎记为 `<ENGINE>`。先把解压内容当作不可信静态数据，检查秘密窃取、外传联网、任意执行、提权、持久化、破坏性删除、混淆/二进制、符号链接、依赖与安装生命周期；审查通过前不得执行其中任何脚本。通过后完整阅读：
    - `<ENGINE>/README.md`
    - `<ENGINE>/SKILL.md`
-   - `<ENGINE>/references/qa-inventory.md`
    然后运行 `<ENGINE>/tests/run-tests.sh`。测试失败时先定位并修复，禁止跳过。
 
 4. 确认官方 Codex 至少运行过一次，且 `~/.codex/config.toml` 已存在。运行：
@@ -39,12 +38,12 @@
    `~/.codex/codex-dream-skin-studio/scripts/customize-theme-macos.sh --image "<图片绝对路径>" --name "我的 Codex Dream Skin" --no-apply`
    如果我在消息中另写了主题名称、口号或配色，则优先使用我提供的内容。必须让脚本完成图片转换与压缩，不要手工覆盖项目源文件。若没有图片，保留项目内置示例主题。
 
-6. 我明确授权你在本次部署中关闭并重启官方 Codex 一次，以启用本机回环 CDP。只允许处理官方 Codex 及本项目可核验身份的注入守护进程，不得关闭其他应用。使用安装后的启动脚本执行真实重启，不要让我自行猜测是否生效。
+6. 我明确授权你在本次部署中关闭并重启官方 Codex 一次，以启用父子进程专用 CDP pipe。不得开放 localhost 调试端口或使用 TCP/WebSocket 回退。只允许处理官方 Codex 及本项目可核验身份的控制器进程，不得关闭其他应用。使用安装后的启动脚本执行真实重启，不要让我自行猜测是否生效。
 
 7. 启动后必须运行：
    - `~/.codex/codex-dream-skin-studio/scripts/doctor-macos.sh --require-live`
-   - `~/.codex/codex-dream-skin-studio/scripts/verify-dream-skin-macos.sh --reload --screenshot "<首页验收截图绝对路径>"`
-   验证器必须真实返回 `pass: true`。随后还要检查一个正常任务页面，确认背景存在且正文、菜单、侧栏和输入框仍清晰可用，并保存任务页截图。
+   - `~/.codex/codex-dream-skin-studio/scripts/verify-dream-skin-macos.sh`
+   验证器必须真实返回 `pass: true`。验证证据只能包含布尔结果、计数、版本和进程健康状态；不得保存页面标题、项目名、任务内容、草稿、文件名、账号资料、路由或截图。
 
 8. 检查桌面已存在以下四个入口：
    - `Codex Dream Skin.command`
@@ -52,13 +51,13 @@
    - `Codex Dream Skin - Verify.command`
    - `Codex Dream Skin - Restore.command`
 
-9. 如果失败，读取 `~/Library/Application Support/CodexDreamSkinStudio/` 下的日志并继续修复。不得降低代码签名、回环端口归属、PID 身份、原生结构或截图验证标准；不得用“预计重启后生效”“应该完成”等措辞代替验收。
+9. 如果失败，只读取 `~/Library/Application Support/CodexDreamSkinStudio/` 下由本工具生成的私有、脱敏状态与日志并继续修复。不得降低代码签名、私有 pipe、控制器身份或原生结构验证标准；不得用“预计重启后生效”“应该完成”等措辞代替验收。
 
 最终向我汇报：
 - Codex 主题编辑器版本与官方 Codex 版本；
 - 实际使用的主题名和素材文件；
 - tests、doctor、verify 的真实结果，其中 verify 必须注明是否 `pass: true`；
-- 首页与任务页实机截图绝对路径；
+- privacy-safe verify 是否返回 `pass: true`，且未生成界面截图；
 - 安装目录；
 - 桌面四个入口是否齐全；
 - 一键恢复入口；

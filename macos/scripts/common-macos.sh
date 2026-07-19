@@ -1,6 +1,17 @@
 #!/bin/bash
 
 set -euo pipefail
+umask 077
+
+# A valid signature on the bundled Node binary does not make inherited Node or
+# dynamic-loader hooks safe. Clear every execution/redirection hook before the
+# first bundled-Node invocation; child processes inherit this sanitized base.
+unset NODE_OPTIONS NODE_PATH ELECTRON_RUN_AS_NODE
+unset NODE_REDIRECT_WARNINGS NODE_V8_COVERAGE
+unset DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH
+unset DYLD_FALLBACK_LIBRARY_PATH DYLD_FALLBACK_FRAMEWORK_PATH
+unset LD_PRELOAD LD_LIBRARY_PATH
+unset OPENSSL_CONF OPENSSL_MODULES OPENSSL_ENGINES
 
 if [ -z "${HOME:-}" ]; then
   CURRENT_USER="$(/usr/bin/id -un)"
@@ -12,30 +23,60 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 INJECTOR="$SCRIPT_DIR/injector.mjs"
+PIPE_CONTROLLER="$SCRIPT_DIR/pipe-controller.mjs"
 INSTALL_ROOT="$HOME/.codex/codex-dream-skin-studio"
 STATE_ROOT="$HOME/Library/Application Support/CodexDreamSkinStudio"
 STATE_PATH="$STATE_ROOT/state.json"
 THEME_BACKUP_PATH="$STATE_ROOT/theme-backup.json"
 THEME_DIR="$STATE_ROOT/theme"
+PRIOR_SWIFTBAR_PLUGIN_PATH="$STATE_ROOT/swiftbar-plugin-directory.json"
 CONFIG_PATH="$HOME/.codex/config.toml"
-INJECTOR_LOG="$STATE_ROOT/injector.log"
-INJECTOR_ERROR_LOG="$STATE_ROOT/injector-error.log"
 APP_LOG="$STATE_ROOT/codex-launch.log"
 APP_ERROR_LOG="$STATE_ROOT/codex-launch-error.log"
 START_ERROR_LOG="$STATE_ROOT/start-error.log"
 CODEX_APP_JOB_LABEL="com.openai.codex-dream-skin-studio.app"
 INJECTOR_JOB_LABEL="com.openai.codex-dream-skin-studio.injector"
-EXPECTED_CODEX_TEAM_ID="${CODEX_EXPECTED_TEAM_ID:-2DC432GLL2}"
-SKIN_VERSION="1.7.8"
+EXPECTED_CODEX_TEAM_ID="2DC432GLL2"
+SKIN_VERSION="1.8.0"
+OPERATION_LOCK_DIR="$STATE_ROOT/.operation-lock"
+OPERATION_LOCK_HELD="false"
 
 fail() {
   local message="$*"
-  if [ -n "${START_ERROR_LOG:-}" ] && [ -n "${STATE_ROOT:-}" ]; then
-    /bin/mkdir -p "$STATE_ROOT" 2>/dev/null || true
-    printf '%s %s\n' "$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')" "$message" >> "$START_ERROR_LOG" 2>/dev/null || true
-  fi
   printf 'Codex Dream Skin Studio: %s\n' "$message" >&2
   exit 1
+}
+
+write_start_error_log() {
+  local code="$1" line="$2" mode temp timestamp
+  case "$code" in ''|*[!0-9]*) code="1" ;; esac
+  case "$line" in ''|*[!0-9]*) line="0" ;; esac
+  ensure_state_root
+
+  # Never open or append through the destination path. An existing log must
+  # already be a private, owned regular file; the replacement is built beside
+  # it and renamed over the final basename on the same filesystem.
+  if [ -e "$START_ERROR_LOG" ] || [ -L "$START_ERROR_LOG" ]; then
+    [ -f "$START_ERROR_LOG" ] && [ ! -L "$START_ERROR_LOG" ] \
+      && [ "$(/usr/bin/stat -f '%u' "$START_ERROR_LOG" 2>/dev/null)" = "$(/usr/bin/id -u)" ] \
+      || return 1
+    mode="$(/usr/bin/stat -f '%Lp' "$START_ERROR_LOG" 2>/dev/null)"
+    case "$mode" in 600|400) ;; *) return 1 ;; esac
+  fi
+
+  temp="$(/usr/bin/mktemp "$STATE_ROOT/.start-error.XXXXXX")" || return 1
+  [ -f "$temp" ] && [ ! -L "$temp" ] || { /bin/rm -f "$temp"; return 1; }
+  /bin/chmod 600 "$temp" || { /bin/rm -f "$temp"; return 1; }
+  timestamp="$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  /usr/bin/printf '%s operation_failed exit=%s line=%s\n' \
+    "$timestamp" "$code" "$line" > "$temp" \
+    || { /bin/rm -f "$temp"; return 1; }
+  /bin/chmod 600 "$temp" || { /bin/rm -f "$temp"; return 1; }
+  /bin/mv -f "$temp" "$START_ERROR_LOG" \
+    || { /bin/rm -f "$temp"; return 1; }
+  [ -f "$START_ERROR_LOG" ] && [ ! -L "$START_ERROR_LOG" ] \
+    && [ "$(/usr/bin/stat -f '%u' "$START_ERROR_LOG" 2>/dev/null)" = "$(/usr/bin/id -u)" ] \
+    && [ "$(/usr/bin/stat -f '%Lp' "$START_ERROR_LOG" 2>/dev/null)" = "600" ]
 }
 
 notify_user() {
@@ -56,31 +97,162 @@ end run
 APPLESCRIPT
 }
 
+require_canonical_directory() {
+  local directory="$1" label="$2"
+  [ -d "$directory" ] && [ ! -L "$directory" ] \
+    && [ "$(cd "$directory" && pwd -P)" = "$directory" ] \
+    || fail "$label must be a canonical directory without symlinks: $directory"
+}
+
 ensure_state_root() {
-  /bin/mkdir -p "$STATE_ROOT"
+  require_canonical_directory "$HOME" "The home directory"
+  local library_root="$HOME/Library"
+  local support_root="$library_root/Application Support"
+  [ ! -L "$library_root" ] || fail "The Library directory must not be a symlink."
+  /bin/mkdir -p "$library_root"
+  require_canonical_directory "$library_root" "The Library directory"
+  [ ! -L "$support_root" ] || fail "The Application Support directory must not be a symlink."
+  /bin/mkdir -p "$support_root"
+  require_canonical_directory "$support_root" "The Application Support directory"
+  [ ! -L "$STATE_ROOT" ] || fail "The private state path must not be a symlink: $STATE_ROOT"
+  /bin/mkdir "$STATE_ROOT" 2>/dev/null || [ -d "$STATE_ROOT" ] \
+    || fail "Could not create the private state directory."
+  require_canonical_directory "$STATE_ROOT" "The private state path"
+  [ ! -L "$STATE_PATH" ] || fail "The state file must not be a symlink."
+  [ ! -L "$THEME_DIR" ] || fail "The active theme directory must not be a symlink."
   /bin/chmod 700 "$STATE_ROOT"
 }
 
-# Seed bundled preset packs into the user's themes/ library so a fresh install
-# ships with ready-to-use skins. Idempotent (each preset is refreshed in place)
-# and scoped to preset-* ids, so user-made custom-* packs are never touched.
+remove_exact_owned_tree() {
+  local target="$1" expected="$2" expected_parent="$3" parent
+  [ "$target" = "$expected" ] || fail "Refusing broad cleanup outside the exact install paths."
+  case "$target" in "$HOME/"*) ;; *) fail "Refusing cleanup outside the current home directory." ;; esac
+  require_canonical_directory "$HOME" "The home directory"
+  parent="$(/usr/bin/dirname "$target")"
+  [ "$parent" = "$expected_parent" ] \
+    || fail "Refusing cleanup through an unexpected parent directory."
+  if [ ! -e "$parent" ]; then
+    [ ! -e "$target" ] && [ ! -L "$target" ] && return 0
+    fail "Cleanup parent directory is missing."
+  fi
+  require_canonical_directory "$parent" "The cleanup parent directory"
+  if [ -L "$target" ]; then
+    /bin/rm -f "$target"
+    return 0
+  fi
+  [ ! -e "$target" ] && return 0
+  [ -d "$target" ] && [ "$(cd "$target" && pwd -P)" = "$target" ] \
+    || fail "Refusing cleanup of a non-canonical owned directory."
+  /bin/rm -rf "$target"
+}
+
+acquire_operation_lock() {
+  ensure_state_root
+  local owner="$OPERATION_LOCK_DIR/owner" attempt pid started actual entries saved_token new_token
+  started="$(process_started_at "$$")"
+  [ -n "$started" ] || fail "Could not establish the lifecycle operation identity."
+  for attempt in 1 2 3; do
+    if /bin/mkdir "$OPERATION_LOCK_DIR" 2>/dev/null; then
+      /bin/chmod 700 "$OPERATION_LOCK_DIR"
+      new_token="$(/usr/bin/uuidgen | /usr/bin/tr -d '-' | /usr/bin/tr '[:upper:]' '[:lower:]')"
+      [[ "$new_token" =~ ^[a-f0-9]{32}$ ]] || fail "Could not generate the lifecycle lock token."
+      DREAM_SKIN_LOCK_TOKEN="$new_token"
+      export DREAM_SKIN_LOCK_TOKEN
+      /usr/bin/printf '%s\n%s\n%s\n' "$$" "$started" "$new_token" > "$owner"
+      /bin/chmod 600 "$owner"
+      OPERATION_LOCK_HELD="true"
+      return 0
+    fi
+    [ -d "$OPERATION_LOCK_DIR" ] && [ ! -L "$OPERATION_LOCK_DIR" ] \
+      && [ "$(cd "$OPERATION_LOCK_DIR" && pwd -P)" = "$OPERATION_LOCK_DIR" ] \
+      || fail "The lifecycle operation lock is unsafe."
+    if [ -f "$owner" ] && [ ! -L "$owner" ] \
+      && [ "$(/usr/bin/stat -f '%z' "$owner" 2>/dev/null)" -le 1024 ] 2>/dev/null; then
+      pid="$(/usr/bin/sed -n '1p' "$owner")"
+      actual="$(/usr/bin/sed -n '2p' "$owner")"
+      saved_token="$(/usr/bin/sed -n '3p' "$owner")"
+      if [ "$pid" = "$$" ] && [ "$actual" = "$started" ]; then
+        OPERATION_LOCK_HELD="true"
+        return 0
+      fi
+      if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && /bin/kill -0 "$pid" 2>/dev/null \
+        && [ "$(process_started_at "$pid")" = "$actual" ]; then
+        if [ "$pid" = "$PPID" ] && [ -n "${DREAM_SKIN_LOCK_TOKEN:-}" ] \
+          && [ "$saved_token" = "$DREAM_SKIN_LOCK_TOKEN" ] \
+          && [[ "$saved_token" =~ ^[a-f0-9]{32}$ ]]; then
+          OPERATION_LOCK_HELD="borrowed"
+          return 0
+        fi
+        fail "Another Codex Dream Skin lifecycle operation is already running."
+      fi
+    elif [ "$attempt" -lt 3 ]; then
+      /bin/sleep 0.05
+      continue
+    fi
+    entries="$(/usr/bin/find "$OPERATION_LOCK_DIR" -mindepth 1 -maxdepth 1 -print \
+      | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
+    [ "$entries" -le 1 ] && { [ "$entries" -eq 0 ] || { [ -f "$owner" ] && [ ! -L "$owner" ]; }; } \
+      || fail "The stale lifecycle lock contains unexpected files."
+    /bin/rm -f "$owner"
+    /bin/rmdir "$OPERATION_LOCK_DIR" 2>/dev/null \
+      || fail "Could not safely recover the stale lifecycle operation lock."
+  done
+  fail "Could not acquire the lifecycle operation lock."
+}
+
+release_operation_lock() {
+  if [ "$OPERATION_LOCK_HELD" = "borrowed" ]; then
+    OPERATION_LOCK_HELD="false"
+    return 0
+  fi
+  [ "$OPERATION_LOCK_HELD" = "true" ] || return 0
+  local owner="$OPERATION_LOCK_DIR/owner" pid started
+  if [ -f "$owner" ] && [ ! -L "$owner" ]; then
+    pid="$(/usr/bin/sed -n '1p' "$owner" 2>/dev/null || true)"
+    started="$(/usr/bin/sed -n '2p' "$owner" 2>/dev/null || true)"
+    if [ "$pid" = "$$" ] && [ "$started" = "$(process_started_at "$$")" ]; then
+      /bin/rm -f "$owner"
+      /bin/rmdir "$OPERATION_LOCK_DIR" 2>/dev/null || true
+    fi
+  fi
+  OPERATION_LOCK_HELD="false"
+}
+
 seed_bundled_presets() {
   local presets_root="$PROJECT_ROOT/presets"
   [ -d "$presets_root" ] || return 0
   local themes_root="$STATE_ROOT/themes"
+  [ ! -L "$themes_root" ] || fail "The saved theme library must not be a symlink."
   /bin/mkdir -p "$themes_root"
-  /bin/rm -rf "$themes_root/preset-codex-1907-compatible"
+  [ "$(cd "$themes_root" && pwd -P)" = "$themes_root" ] \
+    || fail "The saved theme library must be canonical."
+  /bin/chmod 700 "$themes_root"
+  safe_remove_bundled_preset() {
+    local target="$1" base
+    [ "$(/usr/bin/dirname "$target")" = "$themes_root" ] || fail "Refusing broad preset cleanup."
+    base="$(/usr/bin/basename "$target")"
+    case "$base" in preset-*) ;; *) fail "Refusing non-preset cleanup." ;; esac
+    [ ! -L "$target" ] || fail "A bundled preset destination must not be a symlink."
+    if [ -e "$target" ]; then
+      [ -d "$target" ] && [ "$(cd "$target" && pwd -P)" = "$target" ] \
+        || fail "A bundled preset destination is not a canonical directory."
+      /bin/rm -rf "$target"
+    fi
+  }
+  safe_remove_bundled_preset "$themes_root/preset-codex-1907-compatible"
   local src id dest entry
   for src in "$presets_root"/preset-*/; do
     [ -d "$src" ] || continue
     [ -f "${src}theme.json" ] || continue
+    [ ! -L "$src" ] || fail "Bundled preset must not be a symlink: $src"
     id="$(/usr/bin/basename "$src")"
     dest="$themes_root/$id"
-    /bin/rm -rf "$dest"
+    safe_remove_bundled_preset "$dest"
     /bin/mkdir -p "$dest"
     /bin/chmod 700 "$dest"
     for entry in "$src"*; do
       [ -f "$entry" ] || continue
+      [ ! -L "$entry" ] || fail "Bundled preset files must not be symlinks."
       /bin/cp "$entry" "$dest/"
     done
     /bin/chmod 600 "$dest"/* 2>/dev/null || true
@@ -97,243 +269,118 @@ migrate_removed_presets() {
 }
 
 discover_codex_app() {
-  local candidate=""
-  local identifier=""
-  local executable_name=""
-  local configured="${CODEX_APP_BUNDLE:-}"
-
+  local candidate="" identifier="" executable_name="" configured="${CODEX_APP_BUNDLE:-}"
+  CODEX_BUNDLE=""
   for candidate in "$configured" \
     "/Applications/ChatGPT.app" "$HOME/Applications/ChatGPT.app" \
     "/Applications/Codex.app" "$HOME/Applications/Codex.app"; do
     [ -n "$candidate" ] || continue
     [ -f "$candidate/Contents/Info.plist" ] || continue
     identifier="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$candidate/Contents/Info.plist" 2>/dev/null || true)"
-    if [ "$identifier" = "com.openai.codex" ]; then
-      CODEX_BUNDLE="$candidate"
-      break
-    fi
+    if [ "$identifier" = "com.openai.codex" ]; then CODEX_BUNDLE="$candidate"; break; fi
   done
-
-  if [ -z "${CODEX_BUNDLE:-}" ]; then
+  if [ -z "$CODEX_BUNDLE" ]; then
     candidate="$(/usr/bin/mdfind 'kMDItemCFBundleIdentifier == "com.openai.codex"' | /usr/bin/head -n 1)"
     if [ -n "$candidate" ] && [ -f "$candidate/Contents/Info.plist" ]; then
       identifier="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$candidate/Contents/Info.plist" 2>/dev/null || true)"
       [ "$identifier" = "com.openai.codex" ] && CODEX_BUNDLE="$candidate"
     fi
   fi
-
-  [ -n "${CODEX_BUNDLE:-}" ] || fail "Could not find the official Codex app bundle (com.openai.codex)."
+  [ -n "$CODEX_BUNDLE" ] || fail "Could not find the official Codex app bundle (com.openai.codex)."
+  [ ! -L "$CODEX_BUNDLE" ] || fail "The Codex app bundle path must not be a symlink."
   executable_name="$(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$CODEX_BUNDLE/Contents/Info.plist")"
   CODEX_EXE="$CODEX_BUNDLE/Contents/MacOS/$executable_name"
   CODEX_VERSION="$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$CODEX_BUNDLE/Contents/Info.plist")"
-  [ -x "$CODEX_EXE" ] || fail "Codex executable is missing: $CODEX_EXE"
+  [ -x "$CODEX_EXE" ] && [ -f "$CODEX_EXE" ] && [ ! -L "$CODEX_EXE" ] \
+    || fail "Codex executable is missing or unsafe: $CODEX_EXE"
   export CODEX_BUNDLE CODEX_EXE CODEX_VERSION
 }
 
 codesign_team_id() {
-  /usr/bin/codesign -dv --verbose=4 "$1" 2>&1 \
-    | /usr/bin/awk -F= '/^TeamIdentifier=/{print $2; exit}'
+  /usr/bin/codesign -dv --verbose=4 "$1" 2>&1 | /usr/bin/awk -F= '/^TeamIdentifier=/{print $2; exit}'
 }
 
 require_macos_runtime() {
   [ "$(/usr/bin/uname -s)" = "Darwin" ] || fail "This launcher requires macOS."
   [ -n "${CODEX_BUNDLE:-}" ] || fail "Discover the Codex app before validating its runtime."
-
   RUNTIME_NODE="$CODEX_BUNDLE/Contents/Resources/cua_node/bin/node"
-  [ -x "$RUNTIME_NODE" ] || fail "The signed Node.js runtime bundled with Codex was not found: $RUNTIME_NODE"
+  [ -x "$RUNTIME_NODE" ] && [ -f "$RUNTIME_NODE" ] && [ ! -L "$RUNTIME_NODE" ] \
+    || fail "The signed Node.js runtime bundled with Codex was not found safely: $RUNTIME_NODE"
   /usr/bin/codesign --verify --deep --strict "$CODEX_BUNDLE" >/dev/null 2>&1 \
     || fail "The Codex app signature is not valid. Restore or reinstall the official app before continuing."
   /usr/bin/codesign --verify --strict "$RUNTIME_NODE" >/dev/null 2>&1 \
     || fail "The Node.js runtime bundled with Codex failed code-signature validation."
-
   CODEX_TEAM_ID="$(codesign_team_id "$CODEX_BUNDLE")"
   NODE_TEAM_ID="$(codesign_team_id "$RUNTIME_NODE")"
   [ "$CODEX_TEAM_ID" = "$EXPECTED_CODEX_TEAM_ID" ] \
     || fail "Unexpected Codex signing team: ${CODEX_TEAM_ID:-missing}."
   [ "$NODE_TEAM_ID" = "$CODEX_TEAM_ID" ] \
     || fail "The bundled Node.js signer does not match the Codex app signer."
-
-  local machine_arch
-  local node_major
+  local machine_arch node_major
   machine_arch="$(/usr/bin/uname -m)"
   /usr/bin/file "$RUNTIME_NODE" | /usr/bin/grep -q "$machine_arch" \
     || fail "The Codex Node.js runtime does not match this Mac architecture ($machine_arch)."
-  NODE_VERSION="$($RUNTIME_NODE --version)"
-  node_major="${NODE_VERSION#v}"
-  node_major="${node_major%%.*}"
+  NODE_VERSION="$("$RUNTIME_NODE" --version)"
+  node_major="${NODE_VERSION#v}"; node_major="${node_major%%.*}"
   case "$node_major" in ''|*[!0-9]*) fail "Could not parse bundled Node.js version: $NODE_VERSION" ;; esac
   [ "$node_major" -ge 20 ] || fail "Codex bundled Node.js $NODE_VERSION is too old; version 20 or newer is required."
-
   NODE="$RUNTIME_NODE"
   export NODE RUNTIME_NODE NODE_VERSION CODEX_TEAM_ID NODE_TEAM_ID
 }
 
+ensure_node_runtime() {
+  discover_codex_app
+  require_macos_runtime
+}
+
 codex_main_pids() {
-  local pid
-  local command_line
+  local pid command_line
   while read -r pid command_line; do
     [ -n "$pid" ] || continue
-    case "$command_line" in
-      "$CODEX_EXE"*) printf '%s\n' "$pid" ;;
-    esac
+    case "$command_line" in "$CODEX_EXE"|"$CODEX_EXE "*) printf '%s\n' "$pid" ;; esac
   done < <(/bin/ps -axo pid=,command=)
 }
 
-codex_is_running() {
-  [ -n "$(codex_main_pids)" ]
-}
+codex_is_running() { [ -n "$(codex_main_pids)" ]; }
 
 process_started_at() {
   /bin/ps -p "$1" -o lstart= 2>/dev/null | /usr/bin/awk '{$1=$1; print}'
 }
 
-recorded_injector_process_matches() {
-  local pid="$1"
-  local expected_start="${2:-}"
-  local expected_node="${3:-}"
-  local expected_injector="${4:-}"
-  local expected_port="${5:-}"
-  local command_line=""
-  local command_lower=""
-  local node_lower=""
-  local injector_lower=""
-  local actual_start=""
-
-  # A recorded PID is only safe to signal when the complete launch identity
-  # was persisted.  Do not fall back to the current process paths: a stale or
-  # hand-edited state file must fail closed instead of authorizing a reused PID.
-  [ -n "$expected_start" ] && [ -n "$expected_node" ] && [ -n "$expected_injector" ] || return 1
-  case "$expected_port" in
-    ''|*[!0-9]*) return 1 ;;
-  esac
-  /bin/kill -0 "$pid" 2>/dev/null || return 1
-  command_line="$(/bin/ps -p "$pid" -o command= 2>/dev/null || true)"
-  [ -n "$command_line" ] || return 1
-  command_lower="$(printf '%s' "$command_line" | /usr/bin/tr '[:upper:]' '[:lower:]')"
-  injector_lower="$(printf '%s' "$expected_injector" | /usr/bin/tr '[:upper:]' '[:lower:]')"
-  node_lower="$(printf '%s' "$expected_node" | /usr/bin/tr '[:upper:]' '[:lower:]')"
-  case "$command_lower" in "$node_lower "*) ;; *) return 1 ;; esac
-  # The watcher launch shape is deliberately matched as tokens.  In
-  # particular, `--port 93410` must never satisfy a saved `9341` identity.
-  case "$command_lower" in
-    *"$injector_lower --watch --port $expected_port --theme-dir "*) ;;
-    *) return 1 ;;
-  esac
-  actual_start="$(process_started_at "$pid")"
-  [ -n "$actual_start" ] && [ "$actual_start" = "$expected_start" ] || return 1
-  return 0
+release_codex_launchd_job() {
+  /bin/launchctl remove "gui/$(/usr/bin/id -u)/$CODEX_APP_JOB_LABEL" >/dev/null 2>&1 || true
+  /bin/launchctl remove "$CODEX_APP_JOB_LABEL" >/dev/null 2>&1 || true
+  /bin/launchctl remove "$INJECTOR_JOB_LABEL" >/dev/null 2>&1 || true
 }
 
 stop_codex() {
-  local allow_force="${1:-false}"
-  local deadline
-  local pid
-
+  local allow_force="${1:-false}" deadline pid
   release_codex_launchd_job
   codex_is_running || return 0
   /usr/bin/osascript -e 'tell application id "com.openai.codex" to quit' >/dev/null 2>&1 || true
   deadline=$((SECONDS + 15))
   while codex_is_running && [ "$SECONDS" -lt "$deadline" ]; do /bin/sleep 0.25; done
   codex_is_running || return 0
-
-  [ "$allow_force" = "true" ] || fail "Codex did not close within 15 seconds; explicit restart authorization is required for a forced stop."
-  while IFS= read -r pid; do
-    [ -n "$pid" ] && /bin/kill -TERM "$pid" 2>/dev/null || true
-  done < <(codex_main_pids)
+  [ "$allow_force" = "true" ] \
+    || fail "Codex did not close within 15 seconds; explicit restart authorization is required for a forced stop."
+  while IFS= read -r pid; do [ -n "$pid" ] && /bin/kill -TERM "$pid" 2>/dev/null || true; done < <(codex_main_pids)
   deadline=$((SECONDS + 5))
   while codex_is_running && [ "$SECONDS" -lt "$deadline" ]; do /bin/sleep 0.25; done
   if codex_is_running; then
-    while IFS= read -r pid; do
-      [ -n "$pid" ] && /bin/kill -KILL "$pid" 2>/dev/null || true
-    done < <(codex_main_pids)
+    while IFS= read -r pid; do [ -n "$pid" ] && /bin/kill -KILL "$pid" 2>/dev/null || true; done < <(codex_main_pids)
   fi
   /bin/sleep 0.5
   codex_is_running && fail "Codex could not be stopped safely."
-  return 0
-}
-
-listener_pids() {
-  /usr/sbin/lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null | /usr/bin/sort -u || true
-}
-
-port_is_available() {
-  [ -z "$(listener_pids "$1")" ]
-}
-
-pid_is_codex_descendant() {
-  local current="$1"
-  local command_line=""
-  local parent=""
-  local depth=0
-  while [ "$current" -gt 1 ] 2>/dev/null && [ "$depth" -lt 32 ]; do
-    command_line="$(/bin/ps -p "$current" -o command= 2>/dev/null || true)"
-    case "$command_line" in "$CODEX_EXE"*) return 0 ;; esac
-    parent="$(/bin/ps -p "$current" -o ppid= 2>/dev/null | /usr/bin/awk '{$1=$1; print}')"
-    case "$parent" in ''|*[!0-9]*) return 1 ;; esac
-    [ "$parent" -ne "$current" ] || return 1
-    current="$parent"
-    depth=$((depth + 1))
-  done
-  return 1
-}
-
-port_belongs_to_codex() {
-  local port="$1"
-  local found="false"
-  local pid
-  while IFS= read -r pid; do
-    [ -n "$pid" ] || continue
-    found="true"
-    pid_is_codex_descendant "$pid" || return 1
-  done < <(listener_pids "$port")
-  [ "$found" = "true" ]
-}
-
-# Cheap: can we talk to a loopback DevTools HTTP endpoint?
-cdp_http_ready() {
-  local port="$1"
-  /usr/bin/curl --noproxy '*' --silent --fail --max-time 1 \
-    "http://127.0.0.1:${port}/json/version" >/dev/null 2>&1
-}
-
-verified_cdp_endpoint() {
-  local port="$1"
-  port_belongs_to_codex "$port" || return 1
-  cdp_http_ready "$port"
-}
-
-select_available_port() {
-  local preferred="$1"
-  local candidate="$preferred"
-  local last=$((preferred + 100))
-  [ "$last" -le 65535 ] || last=65535
-  while [ "$candidate" -le "$last" ]; do
-    if port_is_available "$candidate"; then
-      printf '%s\n' "$candidate"
-      return 0
-    fi
-    candidate=$((candidate + 1))
-  done
-  fail "No free loopback port was found between $preferred and $last."
-}
-
-wait_for_cdp() {
-  local port="$1"
-  local deadline=$((SECONDS + 45))
-  local last_note=0
-  while [ "$SECONDS" -lt "$deadline" ]; do
-    verified_cdp_endpoint "$port" && return 0
-    if [ $((SECONDS - last_note)) -ge 8 ]; then
-      last_note=$SECONDS
-      printf 'Waiting for Codex debug port %s… (%ss)\n' "$port" "$SECONDS" >&2
-    fi
-    /bin/sleep 0.35
-  done
-  return 1
 }
 
 state_field() {
-  local key="$1"
+  local key="$1" mode
+  [ -f "$STATE_PATH" ] && [ ! -L "$STATE_PATH" ] \
+    && [ "$(/usr/bin/stat -f '%u' "$STATE_PATH" 2>/dev/null)" = "$(/usr/bin/id -u)" ] \
+    && [ "$(/usr/bin/stat -f '%z' "$STATE_PATH" 2>/dev/null)" -le 65536 ] 2>/dev/null \
+    || return 1
+  mode="$(/usr/bin/stat -f '%Lp' "$STATE_PATH" 2>/dev/null)"
+  case "$mode" in 600|400) ;; *) return 1 ;; esac
   "$NODE" -e '
     const fs = require("node:fs");
     const value = JSON.parse(fs.readFileSync(process.argv[1], "utf8"))[process.argv[2]];
@@ -341,298 +388,251 @@ state_field() {
   ' "$STATE_PATH" "$key"
 }
 
-restore_runtime_context_from_state() {
-  [ -f "$STATE_PATH" ] || return 0
-  local value=""
-
-  value="$(state_field codexBundle 2>/dev/null || true)"
-  # Only trust cached paths that still exist — Codex.app was renamed to
-  # ChatGPT.app (26.707), so a stale bundle/exe must not hijack launch.
-  if [ -n "$value" ] && [ -d "$value" ]; then CODEX_BUNDLE="$value"; fi
-  value="$(state_field codexExe 2>/dev/null || true)"
-  if [ -n "$value" ] && [ -x "$value" ]; then CODEX_EXE="$value"; fi
-  value="$(state_field codexVersion 2>/dev/null || true)"
-  [ -z "$value" ] || CODEX_VERSION="$value"
-  value="$(state_field codexTeamId 2>/dev/null || true)"
-  [ -z "$value" ] || CODEX_TEAM_ID="$value"
-
-  export CODEX_BUNDLE CODEX_EXE CODEX_VERSION CODEX_TEAM_ID
+controller_process_matches() {
+  local pid="$1" expected_start="$2" expected_node="$3" expected_controller="$4" expected_token="$5"
+  local command_line actual_start
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$pid" != "0" ] && [ -n "$expected_start" ] && [ -n "$expected_node" ] \
+    && [ -n "$expected_controller" ] && [[ "$expected_token" =~ ^[a-f0-9]{32,128}$ ]] || return 1
+  /bin/kill -0 "$pid" 2>/dev/null || return 1
+  command_line="$(/bin/ps -p "$pid" -o command= 2>/dev/null || true)"
+  case "$command_line" in "$expected_node $expected_controller "*) ;; *) return 1 ;; esac
+  case " $command_line " in *" --instance-token $expected_token "*) ;; *) return 1 ;; esac
+  actual_start="$(process_started_at "$pid")"
+  [ -n "$actual_start" ] && [ "$actual_start" = "$expected_start" ]
 }
 
-write_state() {
-  local port="$1"
-  local injector_pid="$2"
-  local injector_started_at="$3"
-  local codex_pid="$4"
-  local node_ver="${NODE_VERSION:-unknown}"
-  local bundle="${CODEX_BUNDLE:-}"
-  local exe="${CODEX_EXE:-}"
-  local app_ver="${CODEX_VERSION:-}"
-  local team="${CODEX_TEAM_ID:-}"
-  "$NODE" -e '
-    const fs = require("node:fs");
-    const [file, version, port, pid, startedAt, injector, node, nodeVersion, bundle, exe, appVersion, teamId, root, themeDir, codexPid, arch] = process.argv.slice(1);
-    const state = {
-      schemaVersion: 4,
-      platform: `darwin-${arch}`,
-      skinVersion: version,
-      injectorProtocol: 2,
-      port: Number(port),
-      injectorPid: Number(pid),
-      injectorStartedAt: startedAt,
-      injectorPath: injector,
-      nodePath: node,
-      nodeVersion,
-      codexBundle: bundle,
-      codexExe: exe,
-      codexVersion: appVersion,
-      codexTeamId: teamId,
-      codexPid: Number(codexPid || 0),
-      projectRoot: root,
-      themeDir,
-      createdAt: new Date().toISOString()
-    };
-    const temporary = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
-    fs.renameSync(temporary, file);
-  ' "$STATE_PATH" "$SKIN_VERSION" "$port" "$injector_pid" "$injector_started_at" "$INJECTOR" "$NODE" "$node_ver" "$bundle" "$exe" "$app_ver" "$team" "$PROJECT_ROOT" "$THEME_DIR" "$codex_pid" "$(/usr/bin/uname -m)"
+legacy_injector_process_matches() {
+  local pid="$1" expected_start="$2" expected_node="$3" expected_injector="$4"
+  local command_line actual_start
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$pid" != "0" ] && [ -n "$expected_start" ] && [ -n "$expected_node" ] && [ -n "$expected_injector" ] || return 1
+  /bin/kill -0 "$pid" 2>/dev/null || return 1
+  command_line="$(/bin/ps -p "$pid" -o command= 2>/dev/null || true)"
+  case "$command_line" in "$expected_node $expected_injector --watch "*) ;; *) return 1 ;; esac
+  actual_start="$(process_started_at "$pid")"
+  [ -n "$actual_start" ] && [ "$actual_start" = "$expected_start" ]
 }
 
-stop_recorded_injector() {
-  [ -f "$STATE_PATH" ] || return 0
-  local pid
-  local saved_port
-  local saved_start
-  local saved_node
-  local saved_injector
-  if ! pid="$(state_field injectorPid 2>/dev/null)" || [ -z "${pid:-}" ]; then
-    printf 'Dream Skin state is damaged or missing its injector PID; state was preserved.\n' >&2
-    return 1
+stop_identity_bound_process() {
+  local kind="$1" pid="$2" started="$3" node="$4" program="$5" token="${6:-}"
+  local deadline matcher="controller_process_matches"
+  [ "$kind" = "legacy" ] && matcher="legacy_injector_process_matches"
+  if ! /bin/kill -0 "$pid" 2>/dev/null; then return 0; fi
+  if [ "$matcher" = "controller_process_matches" ]; then
+    controller_process_matches "$pid" "$started" "$node" "$program" "$token" || return 1
+  else
+    legacy_injector_process_matches "$pid" "$started" "$node" "$program" || return 1
   fi
-  # Already paused / no daemon
-  if [ "$pid" = "0" ]; then
-    /bin/launchctl remove "$INJECTOR_JOB_LABEL" >/dev/null 2>&1 || true
-    return 0
-  fi
-  case "$pid" in
-    *[!0-9]*|??????????*)
-      printf 'Recorded Dream Skin injector PID is invalid; state was preserved.\n' >&2
-      return 1
-      ;;
-  esac
-  while [ "${pid#0}" != "$pid" ]; do pid="${pid#0}"; done
-  if [ -z "$pid" ]; then
-    /bin/launchctl remove "$INJECTOR_JOB_LABEL" >/dev/null 2>&1 || true
-    return 0
-  fi
-
-  # Load and validate every recorded identity field before probing or
-  # signalling the PID.  Missing fields are not treated as a harmless legacy
-  # state: preserving the evidence is safer than guessing which process is
-  # allowed to receive TERM/KILL.
-  saved_port="$(state_field port 2>/dev/null || true)"
-  saved_start="$(state_field injectorStartedAt 2>/dev/null || true)"
-  saved_node="$(state_field nodePath 2>/dev/null || true)"
-  saved_injector="$(state_field injectorPath 2>/dev/null || true)"
-  case "$saved_port" in
-    ''|*[!0-9]*)
-      printf 'Recorded Dream Skin injector port is missing or invalid; state was preserved.\n' >&2
-      return 1
-      ;;
-  esac
-  [ "$saved_port" -ge 1024 ] && [ "$saved_port" -le 65535 ] || {
-    printf 'Recorded Dream Skin injector port is out of range; state was preserved.\n' >&2
-    return 1
-  }
-  if [ -z "$saved_start" ] || [ -z "$saved_node" ] || [ -z "$saved_injector" ]; then
-    printf 'Recorded Dream Skin injector identity is incomplete; state was preserved.\n' >&2
-    return 1
-  fi
-  /bin/kill -0 "$pid" 2>/dev/null || {
-    /bin/launchctl remove "$INJECTOR_JOB_LABEL" >/dev/null 2>&1 || true
-    return 0
-  }
-  if ! recorded_injector_process_matches "$pid" "$saved_start" "$saved_node" "$saved_injector" "$saved_port"; then
-    # The process may have exited between the initial kill -0 probe and the
-    # identity check. A dead (or already reaped) recorded PID is safe to
-    # forget; a live PID with mismatched identity is never signalled.
-    if ! /bin/kill -0 "$pid" 2>/dev/null || [ -z "$(/bin/ps -p "$pid" -o command= 2>/dev/null || true)" ]; then
-      /bin/launchctl remove "$INJECTOR_JOB_LABEL" >/dev/null 2>&1 || true
-      return 0
-    fi
-    printf 'Recorded injector PID %s is live but its identity does not match; refusing to signal it.\n' "$pid" >&2
-    return 1
-  fi
-  /bin/launchctl remove "$INJECTOR_JOB_LABEL" >/dev/null 2>&1 || true
   /bin/kill -TERM "$pid" 2>/dev/null || true
-  local deadline=$((SECONDS + 6))
+  deadline=$((SECONDS + 14))
   while /bin/kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do /bin/sleep 0.2; done
-  if recorded_injector_process_matches "$pid" "$saved_start" "$saved_node" "$saved_injector" "$saved_port"; then
+  if /bin/kill -0 "$pid" 2>/dev/null; then
+    if [ "$matcher" = "controller_process_matches" ]; then
+      controller_process_matches "$pid" "$started" "$node" "$program" "$token" || return 1
+    else
+      legacy_injector_process_matches "$pid" "$started" "$node" "$program" || return 1
+    fi
     /bin/kill -KILL "$pid" 2>/dev/null || true
   fi
   deadline=$((SECONDS + 2))
-  while recorded_injector_process_matches "$pid" "$saved_start" "$saved_node" "$saved_injector" "$saved_port" \
-    && [ "$SECONDS" -lt "$deadline" ]; do
-    /bin/sleep 0.1
-  done
-  if recorded_injector_process_matches "$pid" "$saved_start" "$saved_node" "$saved_injector" "$saved_port"; then
-    printf 'Could not stop the recorded Dream Skin injector (PID %s).\n' "$pid" >&2
-    return 1
+  while /bin/kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do /bin/sleep 0.1; done
+  ! /bin/kill -0 "$pid" 2>/dev/null
+}
+
+stop_recorded_controller() {
+  [ -f "$STATE_PATH" ] || return 0
+  local schema transport pid session started node controller token
+  schema="$(state_field schemaVersion 2>/dev/null || true)"
+  if [ "$schema" = "4" ]; then
+    pid="$(state_field injectorPid 2>/dev/null || true)"
+    case "$pid" in ''|*[!0-9]*) printf 'Legacy injector PID is invalid; state was preserved.\n' >&2; return 1 ;; esac
+    if [ "$pid" = "0" ]; then release_codex_launchd_job; return 0; fi
+    started="$(state_field injectorStartedAt 2>/dev/null || true)"
+    node="$(state_field nodePath 2>/dev/null || true)"
+    controller="$(state_field injectorPath 2>/dev/null || true)"
+    [ "$node" = "${RUNTIME_NODE:-}" ] \
+      && { [ "$controller" = "$INJECTOR" ] || [ "$controller" = "$INSTALL_ROOT/scripts/injector.mjs" ]; } \
+      || { printf 'Legacy injector paths are not trusted; state was preserved.\n' >&2; return 1; }
+    stop_identity_bound_process legacy "$pid" "$started" "$node" "$controller" \
+      || { printf 'Legacy injector identity mismatch; state was preserved.\n' >&2; return 1; }
+    release_codex_launchd_job
+    return 0
+  fi
+  [ "$schema" = "5" ] || { printf 'Unsupported or damaged state; state was preserved.\n' >&2; return 1; }
+  transport="$(state_field transport 2>/dev/null || true)"
+  [ "$transport" = "pipe" ] || { printf 'Unexpected state transport; state was preserved.\n' >&2; return 1; }
+  pid="$(state_field controllerPid 2>/dev/null || true)"
+  case "$pid" in ''|*[!0-9]*) printf 'Controller PID is invalid; state was preserved.\n' >&2; return 1 ;; esac
+  session="$(state_field session 2>/dev/null || true)"
+  if [ "$pid" = "0" ]; then
+    case "$session" in paused|stopped|failed) return 0 ;; *) return 1 ;; esac
+  fi
+  started="$(state_field controllerStartedAt 2>/dev/null || true)"
+  node="$(state_field nodePath 2>/dev/null || true)"
+  controller="$(state_field controllerPath 2>/dev/null || true)"
+  token="$(state_field instanceToken 2>/dev/null || true)"
+  [ "$node" = "${RUNTIME_NODE:-}" ] \
+    && { [ "$controller" = "$PIPE_CONTROLLER" ] \
+      || [ "$controller" = "$INSTALL_ROOT/scripts/pipe-controller.mjs" ]; } \
+    || { printf 'Controller paths do not match the verified runtime; state was preserved.\n' >&2; return 1; }
+  stop_identity_bound_process controller "$pid" "$started" "$node" "$controller" "$token" \
+    || { printf 'Controller identity mismatch; refusing to signal a live process.\n' >&2; return 1; }
+}
+
+pipe_session_is_active() {
+  [ -f "$STATE_PATH" ] || return 1
+  local schema transport session verified pid started node controller token
+  schema="$(state_field schemaVersion 2>/dev/null || true)"
+  transport="$(state_field transport 2>/dev/null || true)"
+  session="$(state_field session 2>/dev/null || true)"
+  verified="$(state_field verificationPass 2>/dev/null || true)"
+  [ "$schema" = "5" ] && [ "$transport" = "pipe" ] && [ "$session" = "active" ] && [ "$verified" = "true" ] || return 1
+  pid="$(state_field controllerPid 2>/dev/null || true)"
+  started="$(state_field controllerStartedAt 2>/dev/null || true)"
+  node="$(state_field nodePath 2>/dev/null || true)"
+  controller="$(state_field controllerPath 2>/dev/null || true)"
+  token="$(state_field instanceToken 2>/dev/null || true)"
+  [ "$node" = "${RUNTIME_NODE:-}" ] \
+    && { [ "$controller" = "$PIPE_CONTROLLER" ] \
+      || [ "$controller" = "$INSTALL_ROOT/scripts/pipe-controller.mjs" ]; } || return 1
+  controller_process_matches "$pid" "$started" "$node" "$controller" "$token"
+}
+
+recorded_controller_is_running() {
+  [ -f "$STATE_PATH" ] && [ ! -L "$STATE_PATH" ] || return 1
+  local schema transport pid started node controller token
+  schema="$(state_field schemaVersion 2>/dev/null || true)"
+  transport="$(state_field transport 2>/dev/null || true)"
+  [ "$schema" = "5" ] && [ "$transport" = "pipe" ] || return 1
+  pid="$(state_field controllerPid 2>/dev/null || true)"
+  started="$(state_field controllerStartedAt 2>/dev/null || true)"
+  node="$(state_field nodePath 2>/dev/null || true)"
+  controller="$(state_field controllerPath 2>/dev/null || true)"
+  token="$(state_field instanceToken 2>/dev/null || true)"
+  [ "$node" = "${RUNTIME_NODE:-}" ] \
+    && { [ "$controller" = "$PIPE_CONTROLLER" ] \
+      || [ "$controller" = "$INSTALL_ROOT/scripts/pipe-controller.mjs" ]; } || return 1
+  controller_process_matches "$pid" "$started" "$node" "$controller" "$token"
+}
+
+recorded_session_was_managed() {
+  [ -f "$STATE_PATH" ] && [ ! -L "$STATE_PATH" ] || return 1
+  local schema transport session pid started node program token
+  schema="$(state_field schemaVersion 2>/dev/null || true)"
+  session="$(state_field session 2>/dev/null || true)"
+  if [ "$schema" = "4" ]; then
+    pid="$(state_field injectorPid 2>/dev/null || true)"
+    started="$(state_field injectorStartedAt 2>/dev/null || true)"
+    node="$(state_field nodePath 2>/dev/null || true)"
+    program="$(state_field injectorPath 2>/dev/null || true)"
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$node" = "${RUNTIME_NODE:-}" ] \
+      && { [ "$program" = "$INJECTOR" ] || [ "$program" = "$INSTALL_ROOT/scripts/injector.mjs" ]; } \
+      || return 1
+    if /bin/kill -0 "$pid" 2>/dev/null; then
+      legacy_injector_process_matches "$pid" "$started" "$node" "$program"
+      return $?
+    fi
+    return 0
+  fi
+  [ "$schema" = "5" ] || return 1
+  case "$session" in active|starting) ;; *) return 1 ;; esac
+  transport="$(state_field transport 2>/dev/null || true)"
+  [ "$transport" = "pipe" ] || return 1
+  pid="$(state_field controllerPid 2>/dev/null || true)"
+  started="$(state_field controllerStartedAt 2>/dev/null || true)"
+  node="$(state_field nodePath 2>/dev/null || true)"
+  program="$(state_field controllerPath 2>/dev/null || true)"
+  token="$(state_field instanceToken 2>/dev/null || true)"
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$node" = "${RUNTIME_NODE:-}" ] \
+    && { [ "$program" = "$PIPE_CONTROLLER" ] \
+      || [ "$program" = "$INSTALL_ROOT/scripts/pipe-controller.mjs" ]; } \
+    || return 1
+  if /bin/kill -0 "$pid" 2>/dev/null; then
+    controller_process_matches "$pid" "$started" "$node" "$program" "$token"
+    return $?
   fi
   return 0
 }
 
-launch_injector_daemon() {
-  local port="$1"
-  local pid=""
-  local deadline=$((SECONDS + 10))
-  : > "$INJECTOR_LOG"
-  : > "$INJECTOR_ERROR_LOG"
-  /bin/launchctl remove "$INJECTOR_JOB_LABEL" >/dev/null 2>&1 || true
+generate_controller_token() {
+  "$NODE" -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))'
+}
 
-  # Prefer a direct background process — launchctl submit is unreliable on newer macOS.
-  /usr/bin/nohup "$NODE" "$INJECTOR" --watch --port "$port" --theme-dir "$THEME_DIR" \
-    >>"$INJECTOR_LOG" 2>>"$INJECTOR_ERROR_LOG" &
-  pid="$!"
-  /bin/sleep 0.08
-  if [ -n "$pid" ] && /bin/kill -0 "$pid" 2>/dev/null; then
-    printf '%s\n' "$pid"
-    return 0
-  fi
+launch_pipe_controller() {
+  local token="$1" current_user current_logname current_tmp current_lang
+  [ -f "$PIPE_CONTROLLER" ] && [ ! -L "$PIPE_CONTROLLER" ] || fail "Private pipe controller is missing or unsafe."
+  [ -f "$INJECTOR" ] && [ ! -L "$INJECTOR" ] || fail "Skin engine is missing or unsafe."
+  current_user="${USER:-$(/usr/bin/id -un)}"
+  current_logname="${LOGNAME:-$current_user}"
+  current_tmp="${TMPDIR:-/tmp}"
+  current_lang="${LANG:-en_US.UTF-8}"
+  /usr/bin/nohup /usr/bin/env -i \
+    HOME="$HOME" USER="$current_user" LOGNAME="$current_logname" TMPDIR="$current_tmp" \
+    LANG="$current_lang" PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+    "$NODE" "$PIPE_CONTROLLER" \
+      --codex-bundle "$CODEX_BUNDLE" \
+      --codex-exe "$CODEX_EXE" \
+      --codex-version "$CODEX_VERSION" \
+      --codex-team-id "$CODEX_TEAM_ID" \
+      --theme-dir "$THEME_DIR" \
+      --state-path "$STATE_PATH" \
+      --skin-version "$SKIN_VERSION" \
+      --node-path "$NODE" \
+      --node-version "$NODE_VERSION" \
+      --instance-token "$token" >/dev/null 2>&1 &
+  printf '%s\n' "$!"
+}
 
-  # Fallback: launchctl submit
-  /bin/launchctl submit -l "$INJECTOR_JOB_LABEL" -o "$INJECTOR_LOG" -e "$INJECTOR_ERROR_LOG" -- \
-    "$NODE" "$INJECTOR" --watch --port "$port" --theme-dir "$THEME_DIR" >/dev/null 2>&1 || true
-  /bin/launchctl kickstart -k "gui/$(/usr/bin/id -u)/$INJECTOR_JOB_LABEL" >/dev/null 2>&1 || true
+wait_for_controller_active() {
+  local pid="$1" token="$2" deadline=$((SECONDS + 45)) saved_token
   while [ "$SECONDS" -lt "$deadline" ]; do
-    pid="$(/bin/launchctl print "gui/$(/usr/bin/id -u)/$INJECTOR_JOB_LABEL" 2>/dev/null \
-      | /usr/bin/awk '/^[[:space:]]*pid = [0-9]+/{print $3; exit}')"
-    if [ -n "$pid" ] && /bin/kill -0 "$pid" 2>/dev/null; then
-      printf '%s\n' "$pid"
-      return 0
+    /bin/kill -0 "$pid" 2>/dev/null || return 1
+    if [ -f "$STATE_PATH" ]; then
+      saved_token="$(state_field instanceToken 2>/dev/null || true)"
+      [ "$saved_token" = "$token" ] && pipe_session_is_active && return 0
     fi
-    # Also detect the nohup node process by command line
-    pid="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v inj="$INJECTOR" -v port="$port" '
-      index($0, inj) && index($0, "--watch") && index($0, "--port " port " --theme-dir ") { print $1; exit }
-    ')"
-    if [ -n "$pid" ] && /bin/kill -0 "$pid" 2>/dev/null; then
-      printf '%s\n' "$pid"
-      return 0
+    /bin/sleep 0.25
+  done
+  return 1
+}
+
+wait_for_active_theme() {
+  local expected="$1" timeout_seconds="${2:-20}" deadline=$((SECONDS + timeout_seconds)) active verified
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if pipe_session_is_active; then
+      active="$(state_field activeThemeId 2>/dev/null || true)"
+      verified="$(state_field verificationPass 2>/dev/null || true)"
+      [ "$active" = "$expected" ] && [ "$verified" = "true" ] && return 0
     fi
     /bin/sleep 0.2
   done
-  fail "The injector did not start. See $INJECTOR_ERROR_LOG and $INJECTOR_LOG"
+  return 1
 }
 
-# Resolve Node quickly: prefer known Codex path, else full runtime check.
-ensure_node_runtime() {
-  if [ -n "${NODE:-}" ] && [ -x "${NODE:-}" ]; then
-    if [ -z "${NODE_VERSION:-}" ]; then
-      NODE_VERSION="$("$NODE" --version 2>/dev/null || echo unknown)"
-      export NODE_VERSION
-    fi
-    # Fill CODEX_* if missing so write_state does not explode under set -u
-    : "${CODEX_BUNDLE:=}"
-    : "${CODEX_EXE:=}"
-    : "${CODEX_VERSION:=}"
-    : "${CODEX_TEAM_ID:=}"
-    return 0
-  fi
-  local candidate cand_bundle
-  for candidate in \
-    "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node" \
-    "/Applications/Codex.app/Contents/Resources/cua_node/bin/node" \
-    "$HOME/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node" \
-    "$HOME/Applications/Codex.app/Contents/Resources/cua_node/bin/node"
-  do
-    if [ -x "$candidate" ]; then
-      NODE="$candidate"
-      NODE_VERSION="$("$NODE" --version 2>/dev/null || echo unknown)"
-      export NODE NODE_VERSION
-      # Derive the bundle from the chosen node so CODEX_* matches the app that
-      # actually exists on disk (Codex.app vs renamed ChatGPT.app).
-      cand_bundle="${candidate%/Contents/Resources/cua_node/bin/node}"
-      : "${CODEX_BUNDLE:=$cand_bundle}"
-      : "${CODEX_EXE:=$cand_bundle/Contents/MacOS/ChatGPT}"
-      : "${CODEX_VERSION:=}"
-      : "${CODEX_TEAM_ID:=}"
-      restore_runtime_context_from_state
-      return 0
-    fi
-  done
-  discover_codex_app
-  require_macos_runtime
-}
-
-# Fast path when CDP is already open: restart injector + one-shot inject.
-# Returns 0 on success, 1 if CDP is not ready (caller should full-start).
-hot_reapply_theme() {
-  local port="${1:-9341}"
-  local timeout_ms="${2:-8000}"
-  local inj_pid=""
-  local injector_protocol=""
-  local started_at=""
-  local codex_pid=""
-
-  # A generic HTTP listener is not enough for a hot re-apply: only use the
-  # endpoint already verified as belonging to the official Codex process.
-  verified_cdp_endpoint "$port" || return 1
-  ensure_node_runtime || return 1
-
-  injector_protocol="$(state_field injectorProtocol 2>/dev/null || true)"
-  if [ "$injector_protocol" = "2" ]; then
-    inj_pid="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v inj="$INJECTOR" -v port="$port" '
-      index($0, inj) && index($0, "--watch") && index($0, "--port " port " --theme-dir ") { print $1; exit }
-    ')"
-  fi
-  if ! "$NODE" "$INJECTOR" --once --port "$port" --theme-dir "$THEME_DIR" \
-    --timeout-ms "$timeout_ms" >/dev/null 2>&1; then
-    return 1
-  fi
-
-  # A current watcher reloads theme files itself. Start one only when absent.
-  if [ -n "$inj_pid" ] && /bin/kill -0 "$inj_pid" 2>/dev/null; then
-    return 0
-  fi
-  stop_recorded_injector 2>/dev/null || return 1
-  inj_pid="$(launch_injector_daemon "$port")"
-  /bin/kill -0 "$inj_pid" 2>/dev/null || return 1
-  started_at="$(process_started_at "$inj_pid")"
-  codex_pid="$(codex_main_pids 2>/dev/null | /usr/bin/head -n 1)"
-  [ -n "$started_at" ] || started_at="$(/bin/date)"
-  write_state "$port" "$inj_pid" "$started_at" "${codex_pid:-0}"
-  return 0
-}
-
-# Always tear down any leftover launchd babysitter for the themed Codex process.
-# Older builds used `launchctl submit` which can relaunch Codex after the user quits
-# or after SwiftBar exits — that is unexpected and unwanted.
-release_codex_launchd_job() {
-  /bin/launchctl remove "gui/$(/usr/bin/id -u)/$CODEX_APP_JOB_LABEL" >/dev/null 2>&1 || true
-  /bin/launchctl remove "$CODEX_APP_JOB_LABEL" >/dev/null 2>&1 || true
-}
-
-launch_codex_with_cdp() {
-  local port="$1"
-  : > "$APP_LOG"
-  : > "$APP_ERROR_LOG"
-  release_codex_launchd_job
-  # Start as a normal user process (NOT launchctl submit). submit keeps a job
-  # that will restart Codex when the window is closed.
-  /usr/bin/open -na "$CODEX_BUNDLE" --args \
-    --remote-debugging-address=127.0.0.1 \
-    --remote-debugging-port="$port" \
-    >>"$APP_LOG" 2>>"$APP_ERROR_LOG" || true
-  # Fallback if open failed to pass args on some builds
-  if ! codex_is_running; then
-    /usr/bin/nohup "$CODEX_EXE" \
-      --remote-debugging-address=127.0.0.1 \
-      --remote-debugging-port="$port" \
-      >>"$APP_LOG" 2>>"$APP_ERROR_LOG" &
-  fi
+write_paused_state() {
+  ensure_state_root
+  "$NODE" -e '
+    const fs = require("node:fs");
+    const [file, version, controller, node, nodeVersion, themeDir] = process.argv.slice(1);
+    const state = {
+      schemaVersion: 5, transport: "pipe", session: "paused", controllerProtocol: 1,
+      controllerPid: 0, controllerStartedAt: "", controllerPath: controller,
+      instanceToken: "", nodePath: node, nodeVersion, themeDir,
+      skinVersion: version, platform: "macos", verificationPass: false,
+      activeThemeId: "", themeRevision: "", targetCount: 0,
+      pausedAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+    };
+    const temp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    fs.renameSync(temp, file);
+    fs.chmodSync(file, 0o600);
+  ' "$STATE_PATH" "$SKIN_VERSION" "$PIPE_CONTROLLER" "$NODE" "$NODE_VERSION" "$THEME_DIR"
 }
 
 launch_codex_normally() {
   release_codex_launchd_job
-  /usr/bin/open -na "$CODEX_BUNDLE"
+  /usr/bin/open "$CODEX_BUNDLE"
 }

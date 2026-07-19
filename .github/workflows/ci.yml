@@ -13,8 +13,10 @@ jobs:
   static-checks:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
 
@@ -47,3 +49,18 @@ jobs:
           node --test macos/tests/*.test.mjs
           node macos/scripts/injector.mjs --check-payload \
             --theme-dir macos/presets/preset-codex-1907-deep >/dev/null
+
+  macos-regressions:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Run full macOS regressions
+        shell: bash
+        run: |
+          NODE="$(command -v node)" ./macos/tests/run-tests.sh

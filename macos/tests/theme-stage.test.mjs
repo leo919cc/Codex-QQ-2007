@@ -9,7 +9,9 @@ const macosRoot = path.resolve(here, "..");
 const stageScript = path.join(macosRoot, "scripts", "stage-theme.mjs");
 const injectorScript = path.join(macosRoot, "scripts", "injector.mjs");
 const fixtureAsset = path.join(macosRoot, "assets", "portal-hero.png");
-const tempRoot = await fs.mkdtemp(path.join("/tmp", "codex-dream-skin-stage-"));
+const tempRoot = await fs.realpath(
+  await fs.mkdtemp(path.join("/tmp", "codex-dream-skin-stage-")),
+);
 
 function runStage(source, stage) {
   return new Promise((resolve, reject) => {
@@ -103,7 +105,7 @@ try {
     path.join(undecoratedDeep, "theme.json"),
     `${JSON.stringify({ schemaVersion: 1, id: "undecorated-deep", image: "background.png", mode: "deep" })}\n`,
   );
-  assert.deepEqual((await checkPayload(undecoratedDeep)).decorationKeys, ["assistant", "qqShow"],
+  assert.equal((await checkPayload(undecoratedDeep)).pass, true,
     "A valid deep theme without optional decorations must receive bundled defaults.");
 
   const outside = path.join(tempRoot, "outside.png");
@@ -128,6 +130,27 @@ try {
   const symlinkStage = path.join(tempRoot, "symlink-stage");
   await fs.mkdir(symlinkStage);
   await assert.rejects(runStage(symlink, symlinkStage), /symbolic link/);
+
+  for (const [name, theme] of [
+    ["hidden-image", { schemaVersion: 1, id: "hidden-image", image: ".background.png" }],
+    ["hidden-decoration", {
+      schemaVersion: 1,
+      id: "hidden-decoration",
+      image: "background.png",
+      decorations: { assistant: ".assistant.png" },
+    }],
+  ]) {
+    const sourceDir = path.join(tempRoot, name);
+    const stageDir = path.join(tempRoot, `${name}-stage`);
+    await fs.mkdir(sourceDir);
+    await fs.mkdir(stageDir);
+    await fs.copyFile(fixtureAsset, path.join(sourceDir, "background.png"));
+    await fs.copyFile(fixtureAsset, path.join(sourceDir, ".background.png"));
+    await fs.copyFile(fixtureAsset, path.join(sourceDir, ".assistant.png"));
+    await fs.writeFile(path.join(sourceDir, "theme.json"), `${JSON.stringify(theme)}\n`);
+    await assert.rejects(runStage(sourceDir, stageDir), /must not start with a dot/);
+    assert.deepEqual(await fs.readdir(stageDir), [], "Rejected hidden assets must not be staged.");
+  }
 
   console.log("PASS: theme staging snapshots a matched, contained config/image pair.");
 } finally {

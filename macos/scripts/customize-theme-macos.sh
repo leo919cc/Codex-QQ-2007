@@ -1,6 +1,7 @@
 #!/bin/bash
 
 set -euo pipefail
+umask 077
 . "$(cd "$(dirname "$0")" && pwd -P)/common-macos.sh"
 
 IMAGE=""
@@ -31,6 +32,12 @@ done
 discover_codex_app
 require_macos_runtime
 ensure_state_root
+acquire_operation_lock
+trap 'release_operation_lock' EXIT
+[ ! -L "$THEME_DIR" ] || fail "The active theme directory must not be a symlink."
+if [ "$APPLY_NOW" != "true" ] && recorded_controller_is_running; then
+  fail "--no-apply cannot replace the live theme while the managed controller is running; pause it first."
+fi
 
 if [ "$RESET_DEMO" = "true" ]; then
   "$NODE" "$SCRIPT_DIR/write-theme.mjs" reset-demo --output-dir "$THEME_DIR"
@@ -56,9 +63,10 @@ else
   temporary="$THEME_DIR/.${image_name}.tmp.jpg"
   prepared="$THEME_DIR/$image_name"
   cleanup_temporary() { /bin/rm -f "$temporary"; }
-  trap cleanup_temporary EXIT
-  /usr/bin/sips -s format jpeg -s formatOptions 84 -Z 3200 "$IMAGE" --out "$temporary" >/dev/null \
-    || fail "macOS could not convert the selected image. Use PNG, JPEG, HEIC, TIFF, or WebP."
+  trap 'cleanup_temporary; release_operation_lock' EXIT
+  "$NODE" "$SCRIPT_DIR/sanitize-user-image.mjs" \
+    --input "$IMAGE" --output "$temporary" --format jpeg --quality 84 --max-dimension 3200 >/dev/null \
+    || fail "macOS could not safely prepare the selected image. Use PNG, JPEG, HEIC, TIFF, or WebP."
   [ -s "$temporary" ] || fail "The converted image is empty."
   PREPARED_BYTES="$(/usr/bin/stat -f '%z' "$temporary")"
   [ "$PREPARED_BYTES" -le 16777216 ] || fail "The prepared image is larger than 16 MB. Choose a simpler or smaller image."
@@ -71,10 +79,11 @@ else
     --accent "$ACCENT" --secondary "$SECONDARY" --highlight "$HIGHLIGHT"
   /usr/bin/find "$THEME_DIR" -maxdepth 1 -type f -name 'background-*' ! -name "$image_name" -delete
   trap - EXIT
+  trap 'release_operation_lock' EXIT
 fi
 
 if [ "$APPLY_NOW" = "true" ]; then
-  "$SCRIPT_DIR/start-dream-skin-macos.sh" --port 9341 --prompt-restart
+  "$SCRIPT_DIR/start-dream-skin-macos.sh" --prompt-restart
 fi
 
 printf 'Codex Dream Skin Studio theme is ready.\n'

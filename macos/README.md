@@ -22,7 +22,15 @@
 # 恢复官方外观
 ./scripts/restore-dream-skin-macos.sh \
   --restore-base-theme --restart-codex
+
+# 完整卸载已安装的引擎、SwiftBar 插件、marker 启动器和私有主题
+~/.codex/codex-dream-skin-studio/scripts/restore-dream-skin-macos.sh \
+  --uninstall --restart-codex
 ```
+
+「恢复官方外观」会保留换肤工具、SwiftBar 插件、桌面入口和私有主题，以便再次启用。
+只有 `--uninstall` 才会恢复原有 SwiftBar 插件目录设置，并删除项目拥有的安装目录、
+SwiftBar 插件、带项目标记的桌面入口及私有主题/图片；SwiftBar.app 本身不会被卸载。
 
 ## 开发检查
 
@@ -32,4 +40,4 @@ node scripts/injector.mjs --check-payload \
   --theme-dir presets/preset-codex-1907-deep
 ```
 
-运行时只使用官方 Codex.app 内签名的 Node.js，通过回环 CDP 注入 CSS 与非交互装饰节点，不修改应用包、`app.asar` 或代码签名。
+运行时只使用官方 Codex.app 内签名的 Node.js，通过父子进程专用 CDP pipe 注入 CSS 与非交互装饰节点。它不开放 localhost 调试端口，也不修改应用包、`app.asar` 或代码签名。

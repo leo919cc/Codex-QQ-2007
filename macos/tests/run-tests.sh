@@ -954,6 +954,39 @@ DOCTOR_THEME="$DOCTOR_HOME/Library/Application Support/CodexDreamSkinStudio/them
 /bin/mkdir -p "$DOCTOR_HOME/.codex" "$DOCTOR_THEME"
 /bin/cp -R "$ROOT/presets/preset-midnight-aurora/." "$DOCTOR_THEME/"
 /usr/bin/printf '%s\n' 'model = "gpt-5"' > "$DOCTOR_HOME/.codex/config.toml"
-/usr/bin/env HOME="$DOCTOR_HOME" "$ROOT/scripts/doctor-macos.sh" >/dev/null
+DOCTOR_OUTPUT="$TMP/doctor-output.json"
+DOCTOR_ERROR="$TMP/doctor-error.log"
+DOCTOR_MISSING_APP="$TMP/doctor-missing-app.expected"
+/usr/bin/printf '%s\n' \
+  'Codex Dream Skin Studio: Could not find the official Codex app bundle (com.openai.codex).' \
+  > "$DOCTOR_MISSING_APP"
+DOCTOR_STATUS=0
+/usr/bin/env -u CODEX_APP_BUNDLE HOME="$DOCTOR_HOME" \
+  "$ROOT/scripts/doctor-macos.sh" >"$DOCTOR_OUTPUT" 2>"$DOCTOR_ERROR" \
+  || DOCTOR_STATUS="$?"
+case "$DOCTOR_STATUS" in
+  0)
+    [ ! -s "$DOCTOR_ERROR" ] || {
+      /bin/cat "$DOCTOR_ERROR" >&2
+      exit 1
+    }
+    "$NODE" -e '
+      const value = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+      if (value.pass !== true || value.officialAppSignatureValid !== true || value.transport !== "pipe") {
+        process.exit(1);
+      }
+    ' "$DOCTOR_OUTPUT"
+    ;;
+  1)
+    [ ! -s "$DOCTOR_OUTPUT" ] && /usr/bin/cmp -s "$DOCTOR_ERROR" "$DOCTOR_MISSING_APP" || {
+      /bin/cat "$DOCTOR_ERROR" >&2
+      exit 1
+    }
+    ;;
+  *)
+    /bin/cat "$DOCTOR_ERROR" >&2
+    exit 1
+    ;;
+esac
 
-printf 'PASS: syntax, payload, bundled presets, preset seeding, runtime-state safety, custom-theme, config round-trips, HOME recovery, signature, and doctor checks.\n'
+printf 'PASS: syntax, payload, bundled presets, preset seeding, runtime-state safety, custom-theme, config round-trips, HOME recovery, signature, and fail-closed doctor checks.\n'

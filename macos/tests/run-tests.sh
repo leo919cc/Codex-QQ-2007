@@ -216,9 +216,62 @@ if /usr/bin/printf '%s\n' "$MENU_IMAGE_OUTPUT" | /usr/bin/grep -F -q 'bad'; then
   exit 1
 fi
 
+# Shell integration tests need a Node runtime but GitHub's clean macOS runners
+# do not include the official Codex app. Keep the production signature boundary
+# intact: copy only the engine into the private test directory and override
+# runtime discovery in that disposable copy.
+RUNTIME_TEST_ROOT="$TMP/runtime-test-engine"
+RUNTIME_TEST_NODE="$("$NODE" -e 'process.stdout.write(require("node:fs").realpathSync(process.execPath))')"
+case "$RUNTIME_TEST_ROOT/" in "$TMP/"*) ;; *) exit 1 ;; esac
+"$NODE" -e '
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const scripts = process.argv[1];
+  const common = fs.readFileSync(path.join(scripts, "common-macos.sh"), "utf8");
+  const ensureRuntime = common.match(/^ensure_node_runtime\(\) \{[\s\S]*?^\}/m)?.[0] || "";
+  const migrate = common.match(/^migrate_removed_presets\(\) \{[\s\S]*?^\}/m)?.[0] || "";
+  if (!ensureRuntime.includes("discover_codex_app") || !ensureRuntime.includes("require_macos_runtime")) process.exit(1);
+  if (!migrate.includes("ensure_node_runtime")) process.exit(1);
+  for (const name of ["switch-theme-macos.sh", "personalize-codex-2007-macos.sh"]) {
+    const source = fs.readFileSync(path.join(scripts, name), "utf8");
+    if (!/^ensure_node_runtime$/m.test(source.trim())) process.exit(1);
+  }
+  const pending = [scripts];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const file = path.join(current, entry.name);
+      if (entry.isDirectory()) pending.push(file);
+      else if (entry.isFile() && fs.readFileSync(file, "utf8").includes("DREAM_SKIN_TEST_")) process.exit(1);
+    }
+  }
+' "$ROOT/scripts"
+/bin/mkdir -p "$RUNTIME_TEST_ROOT"
+/bin/cp -R "$ROOT/scripts" "$ROOT/assets" "$ROOT/presets" "$RUNTIME_TEST_ROOT/"
+# If a --no-apply path ever regresses into startup, fail instead of launching Codex.
+/usr/bin/printf '%s\n' '#!/bin/bash' \
+  'printf "Test fixture refused to start Codex.\n" >&2' 'exit 97' \
+  > "$RUNTIME_TEST_ROOT/scripts/start-dream-skin-macos.sh"
+/bin/chmod 700 "$RUNTIME_TEST_ROOT/scripts/start-dream-skin-macos.sh"
+/usr/bin/printf '%s\n' \
+  '' \
+  '# Test-copy override: production common-macos.sh remains unchanged.' \
+  'ensure_node_runtime() {' \
+  '  [ "${DREAM_SKIN_TEST_MODE:-}" = "1" ] || fail "Test runtime mode was not enabled."' \
+  '  [ -x "${DREAM_SKIN_TEST_NODE:-}" ] && [ -f "$DREAM_SKIN_TEST_NODE" ] && [ ! -L "$DREAM_SKIN_TEST_NODE" ] || fail "Test Node is unsafe."' \
+  '  NODE="$DREAM_SKIN_TEST_NODE"' \
+  '  RUNTIME_NODE="$NODE"' \
+  '  NODE_VERSION="$("$NODE" --version)"' \
+  '  export NODE RUNTIME_NODE NODE_VERSION' \
+  '}' >> "$RUNTIME_TEST_ROOT/scripts/common-macos.sh"
+runtime_test_env() {
+  /usr/bin/env -i PATH="/usr/bin:/bin:/usr/sbin:/sbin" LANG=C \
+    DREAM_SKIN_TEST_MODE=1 DREAM_SKIN_TEST_NODE="$RUNTIME_TEST_NODE" "$@"
+}
+
 # seed_bundled_presets is idempotent and must never touch user custom-* packs.
 /bin/mkdir -p "$TMP/seed-home"
-/usr/bin/env HOME="$TMP/seed-home" /bin/bash -c '
+runtime_test_env HOME="$TMP/seed-home" /bin/bash -c '
   . "$1/scripts/common-macos.sh"
   ensure_state_root
   themes="$STATE_ROOT/themes"
@@ -236,7 +289,7 @@ fi
   "$NODE" -e '\''const t=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));if(t.id!=="preset-codex-1907-deep")process.exit(1)'\'' "$STATE_ROOT/theme/theme.json"
   seeded="$(/usr/bin/find "$themes" -maxdepth 1 -type d -name "preset-*" | /usr/bin/wc -l | /usr/bin/tr -d " ")"
   [ "$seeded" -ge 4 ] || exit 1
-' _ "$ROOT"
+' _ "$RUNTIME_TEST_ROOT"
 
 SEED_LINK_HOME="$TMP/seed-link-home"
 SEED_LINK_OUTSIDE="$TMP/seed-link-outside"
@@ -267,13 +320,13 @@ SWITCH_STATE="$SWITCH_HOME/Library/Application Support/CodexDreamSkinStudio"
 /usr/bin/printf '%s\n' '{"schemaVersion":1,"id":"old","name":"旧主题","image":"old.png"}' \
   > "$SWITCH_STATE/theme/theme.json"
 : > "$SWITCH_STATE/theme/old.png"
-if /usr/bin/env HOME="$SWITCH_HOME" NODE="$NODE" \
-  "$ROOT/scripts/switch-theme-macos.sh" --id '../escape' --no-apply >/dev/null 2>&1; then
+if runtime_test_env HOME="$SWITCH_HOME" \
+  "$RUNTIME_TEST_ROOT/scripts/switch-theme-macos.sh" --id '../escape' --no-apply >/dev/null 2>&1; then
   printf 'switch-theme unexpectedly accepted a path traversal theme id.\n' >&2
   exit 1
 fi
-/usr/bin/env HOME="$SWITCH_HOME" NODE="$NODE" \
-  "$ROOT/scripts/switch-theme-macos.sh" --id preset-switch-fixture --no-apply >/dev/null
+runtime_test_env HOME="$SWITCH_HOME" \
+  "$RUNTIME_TEST_ROOT/scripts/switch-theme-macos.sh" --id preset-switch-fixture --no-apply >/dev/null
 /usr/bin/cmp -s "$SWITCH_STATE/theme/background.png" \
   "$SWITCH_STATE/themes/preset-switch-fixture/background.png"
 [ ! -e "$SWITCH_STATE/theme/old.png" ]
@@ -289,8 +342,8 @@ PERSONAL_HOME="$TMP/personal-home"
 PERSONAL_STATE="$PERSONAL_HOME/Library/Application Support/CodexDreamSkinStudio"
 /bin/mkdir -p "$PERSONAL_STATE/themes"
 /bin/cp -R "$ROOT/presets/preset-codex-1907-deep" "$PERSONAL_STATE/themes/"
-/usr/bin/env HOME="$PERSONAL_HOME" NODE="$NODE" \
-  "$ROOT/scripts/personalize-codex-2007-macos.sh" \
+runtime_test_env HOME="$PERSONAL_HOME" \
+  "$RUNTIME_TEST_ROOT/scripts/personalize-codex-2007-macos.sh" \
   --nickname '测试用户' \
   --signature '保持好奇，持续构建。' \
   --level 'LV09' \
@@ -308,8 +361,8 @@ PERSONAL_STATE="$PERSONAL_HOME/Library/Application Support/CodexDreamSkinStudio"
       theme.statusText !== "测试用户 · 忙碌 · LV09") process.exit(1);
   if (theme.decorations.assistant !== "assistant.png" || theme.decorations.qqShow !== "qq-show.png") process.exit(1);
 ' "$PERSONAL_STATE/themes"
-/usr/bin/env HOME="$PERSONAL_HOME" NODE="$NODE" \
-  "$ROOT/scripts/switch-theme-macos.sh" --id preset-codex-1907-deep --no-apply >/dev/null
+runtime_test_env HOME="$PERSONAL_HOME" \
+  "$RUNTIME_TEST_ROOT/scripts/switch-theme-macos.sh" --id preset-codex-1907-deep --no-apply >/dev/null
 "$NODE" -e '
   const fs = require("node:fs");
   const theme = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
@@ -337,8 +390,8 @@ PERSONAL_STATUS_JSON="$(/usr/bin/env HOME="$PERSONAL_HOME" \
 /bin/mv "$PERSONAL_STATE/themes/preset-codex-1907-deep/qq-show.png" \
   "$PERSONAL_STATE/themes/preset-codex-1907-deep/qq-show.original"
 /bin/mkdir "$PERSONAL_STATE/themes/preset-codex-1907-deep/qq-show.png"
-if /usr/bin/env HOME="$PERSONAL_HOME" NODE="$NODE" \
-  "$ROOT/scripts/personalize-codex-2007-macos.sh" --status offline \
+if runtime_test_env HOME="$PERSONAL_HOME" \
+  "$RUNTIME_TEST_ROOT/scripts/personalize-codex-2007-macos.sh" --status offline \
   --assistant "$ROOT/assets/portal-hero.png" --qq-show "$ROOT/assets/portal-hero.png" \
   --no-apply >/dev/null 2>&1; then
   printf 'Codex 2007 personalization unexpectedly published over an invalid deep-preset asset.\n' >&2
@@ -364,8 +417,8 @@ if /usr/bin/cmp -s "$ROLLBACK_IMAGE" "$PERSONAL_STATE/preset-codex-1907-deep-ass
   exit 1
 fi
 /usr/bin/chflags uchg "$PERSONAL_STATE/themes/preset-codex-1907-deep/theme.json"
-if /usr/bin/env HOME="$PERSONAL_HOME" NODE="$NODE" \
-  "$ROOT/scripts/personalize-codex-2007-macos.sh" --status offline \
+if runtime_test_env HOME="$PERSONAL_HOME" \
+  "$RUNTIME_TEST_ROOT/scripts/personalize-codex-2007-macos.sh" --status offline \
   --assistant "$ROLLBACK_IMAGE" --qq-show "$ROLLBACK_IMAGE" \
   --no-apply >/dev/null 2>&1; then
   /usr/bin/chflags nouchg "$PERSONAL_STATE/themes/preset-codex-1907-deep/theme.json"
@@ -402,8 +455,8 @@ if "$NODE" "$ROOT/scripts/codex-2007-personalization.mjs" \
   printf 'Codex 2007 personalization unexpectedly followed a symlinked input image.\n' >&2
   exit 1
 fi
-if /usr/bin/env HOME="$PERSONAL_HOME" NODE="$NODE" \
-  "$ROOT/scripts/personalize-codex-2007-macos.sh" --signature '' --no-apply >/dev/null 2>&1; then
+if runtime_test_env HOME="$PERSONAL_HOME" \
+  "$RUNTIME_TEST_ROOT/scripts/personalize-codex-2007-macos.sh" --signature '' --no-apply >/dev/null 2>&1; then
   printf 'Codex 2007 personalization unexpectedly accepted an empty signature.\n' >&2
   exit 1
 fi
@@ -411,8 +464,8 @@ fi
   "$PERSONAL_STATE/themes/preset-codex-1907-deep-real"
 /bin/ln -s preset-codex-1907-deep-real \
   "$PERSONAL_STATE/themes/preset-codex-1907-deep"
-if /usr/bin/env HOME="$PERSONAL_HOME" NODE="$NODE" \
-  "$ROOT/scripts/personalize-codex-2007-macos.sh" --status online --no-apply >/dev/null 2>&1; then
+if runtime_test_env HOME="$PERSONAL_HOME" \
+  "$RUNTIME_TEST_ROOT/scripts/personalize-codex-2007-macos.sh" --status online --no-apply >/dev/null 2>&1; then
   printf 'Codex 2007 personalization unexpectedly followed a symlinked preset directory.\n' >&2
   exit 1
 fi

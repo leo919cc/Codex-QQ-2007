@@ -157,11 +157,16 @@ function verifyOfficialRuntime(options) {
   }
 }
 
-function timeoutAfter(milliseconds, message) {
-  return new Promise((_, reject) => {
-    const timer = setTimeout(() => reject(new Error(message)), milliseconds);
-    timer.unref?.();
+async function raceWithTimeout(candidates, milliseconds, message) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), milliseconds);
   });
+  try {
+    return await Promise.race([...candidates, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function childExitPromise(child) {
@@ -394,10 +399,11 @@ export async function runController(options, dependencyOverrides = {}) {
 
   const stopRuntimeBounded = async (remove) => {
     if (!runtime || typeof runtime.stop !== "function") return;
-    await Promise.race([
-      Promise.resolve().then(() => runtime.stop({ remove })),
-      timeoutAfter(deps.runtimeStopTimeoutMs, "Managed runtime stop timed out"),
-    ]).catch(() => {});
+    await raceWithTimeout(
+      [Promise.resolve().then(() => runtime.stop({ remove }))],
+      deps.runtimeStopTimeoutMs,
+      "Managed runtime stop timed out",
+    ).catch(() => {});
   };
 
   const cleanupOwnedSession = async ({ remove = true, closeBrowser = true } = {}) => {
@@ -481,12 +487,11 @@ export async function runController(options, dependencyOverrides = {}) {
       throw new Error("Managed runtime contract is invalid");
     }
 
-    const startup = await Promise.race([
+    const startup = await raceWithTimeout([
       runtime.ready.then((status) => ({ kind: "ready", status })),
       exit.then((result) => ({ kind: "exit", result })),
       signals.promise.then((result) => ({ kind: "signal", result })),
-      timeoutAfter(START_TIMEOUT_MS, "Codex skin verification timed out"),
-    ]);
+    ], START_TIMEOUT_MS, "Codex skin verification timed out");
     if (startup.kind === "exit") {
       throw new Error(`Codex exited before skin verification (${startup.result.code ?? startup.result.signal})`);
     }

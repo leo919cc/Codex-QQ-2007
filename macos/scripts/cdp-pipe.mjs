@@ -168,7 +168,6 @@ export class CdpPipeConnection extends EventEmitter {
         this.pending.delete(id);
         reject(protocolFailure(`CDP command timed out: ${method}`, { method }));
       }, deadline);
-      timer.unref?.();
       this.pending.set(id, { resolve, reject, timer, method });
       try {
         this.commandStream.write(frame, (error) => {

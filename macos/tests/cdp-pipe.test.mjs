@@ -115,7 +115,11 @@ test("rejects protocol errors, timeouts, malformed and oversized frames", async 
 
   await t.test("timeout", async () => {
     const { connection } = harness({ timeoutMs: 20 });
-    await assert.rejects(connection.send("Browser.getVersion"), /timed out/);
+    const pending = connection.send("Browser.getVersion");
+    const [{ timer }] = connection.pending.values();
+    assert.equal(timer.hasRef(), true);
+    await assert.rejects(pending, /timed out/);
+    assert.equal(connection.pending.size, 0);
   });
 
   await t.test("malformed JSON closes connection", async () => {
